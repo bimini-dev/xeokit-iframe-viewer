@@ -50,6 +50,17 @@ body {
 	line-height: 1.7;
 }
 
+@media (pointer: coarse) {
+	.hint {
+		/* The host's viewer toolbar occupies the lower edge on touch screens. */
+		top: 12px;
+		bottom: auto;
+		left: 12px;
+		right: 12px;
+		text-align: center;
+	}
+}
+
 /* Comment markers (AnnotationsPlugin markerHTML) */
 .comment-marker {
 	position: absolute;

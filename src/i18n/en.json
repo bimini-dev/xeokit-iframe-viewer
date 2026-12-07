@@ -3,5 +3,7 @@
 	"about.close": "Close",
 	"hint": "Left — rotate | Right — pan | Wheel — zoom | Ctrl+wheel — fine zoom",
 	"hintLocked": "View locked | Right — pan | Wheel — zoom | Ctrl+wheel — fine zoom",
+	"hintTouch": "One finger — rotate | Two fingers — pan | Pinch — zoom",
+	"hintLockedTouch": "View locked | One finger — pan | Pinch — zoom",
 	"marker.showComment": "Show note"
 }

@@ -3,5 +3,7 @@
 	"about.close": "Zavřít",
 	"hint": "Levé — otočit | Pravé — posouvat | Kolečko — zoom | Ctrl+kolečko — jemný zoom",
 	"hintLocked": "Pohled je zamčený | Pravé — posouvat | Kolečko — zoom | Ctrl+kolečko — jemný zoom",
+	"hintTouch": "1 prst — otáčet | 2 prsty — posouvat | Sevření prstů — zoom",
+	"hintLockedTouch": "Pohled je zamčený | 1 prst — posouvat | Sevření prstů — zoom",
 	"marker.showComment": "Zobrazit poznámku"
 }

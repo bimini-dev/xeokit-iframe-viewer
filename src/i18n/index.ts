@@ -24,6 +24,12 @@ function resolveLocale(): Locale {
 const locale: Locale = resolveLocale();
 const dictionary: Dictionary = DICTIONARIES[locale];
 
+/** Use the gesture wording wherever the primary pointer is a touch screen. */
+export function navigationHintKey(viewLocked: boolean): string {
+	const touch: boolean = window.matchMedia('(pointer: coarse)').matches;
+	return viewLocked ? (touch ? 'hintLockedTouch' : 'hintLocked') : touch ? 'hintTouch' : 'hint';
+}
+
 /**
  * Look up a translation and substitute positional `{0}`, `{1}`, … placeholders.
  * Falls back to the raw key when a translation is missing.
@@ -44,7 +50,11 @@ export function applyStaticI18n(): void {
 
 	document.querySelectorAll<HTMLElement>('[data-i18n]').forEach((el) => {
 		const key = el.dataset.i18n;
-		if (key) el.textContent = t(key);
+		if (key) {
+			const resolvedKey: string = key === 'hint' ? navigationHintKey(false) : key;
+			el.dataset.i18n = resolvedKey;
+			el.textContent = t(resolvedKey);
+		}
 	});
 	document.querySelectorAll<HTMLElement>('[data-i18n-title]').forEach((el) => {
 		const key = el.dataset.i18nTitle;

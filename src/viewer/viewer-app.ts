@@ -22,7 +22,7 @@ import type {
 	ViewerTool,
 	ZoomDirection
 } from '../protocol';
-import { t } from '../i18n';
+import { navigationHintKey, t } from '../i18n';
 import { HoverHighlight } from './hover';
 import { buildJsonModel, buildXktEntityList, readXktPropertyIdentifiers } from './loaders';
 import { CommentMarkers, type ResolvedMarker } from './markers';
@@ -705,7 +705,7 @@ export class ViewerApp {
 		// xeokit's planView nav mode is precisely "rotation disabled" — pan and dolly keep working.
 		this.viewer.cameraControl.navMode = this.viewLocked ? 'planView' : 'orbit';
 		// Keep `data-i18n` truthful, so a later re-run of applyStaticI18n cannot revert the wording.
-		const key = this.viewLocked ? 'hintLocked' : 'hint';
+		const key: string = navigationHintKey(this.viewLocked);
 		if (this.els.hint) {
 			this.els.hint.dataset.i18n = key;
 			this.els.hint.textContent = t(key);
