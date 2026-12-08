@@ -49,8 +49,9 @@ export class DistanceMeasure {
 	private downY = 0;
 
 	constructor(
-		viewer: Viewer,
-		private canvas: HTMLCanvasElement
+		private viewer: Viewer,
+		private canvas: HTMLCanvasElement,
+		private isViewLocked: () => boolean
 	) {
 		this.plugin = new DistanceMeasurementsPlugin(viewer, {
 			defaultColor: MEASURE_COLOR,
@@ -79,10 +80,12 @@ export class DistanceMeasure {
 		if (active) {
 			this.control.activate();
 			this.canvas.addEventListener('mousedown', this.onMouseDown);
+			this.canvas.addEventListener('mouseup', this.refreshLockedViewPick, true);
 			this.canvas.addEventListener('click', this.onClick);
 			return;
 		}
 		this.canvas.removeEventListener('mousedown', this.onMouseDown);
+		this.canvas.removeEventListener('mouseup', this.refreshLockedViewPick, true);
 		this.canvas.removeEventListener('click', this.onClick);
 		this.control.deactivate(); // also destroys a measurement under construction
 		this.clear();
@@ -136,16 +139,43 @@ export class DistanceMeasure {
 		this.justCompleted = false;
 	};
 
+	private isClick(event: MouseEvent): boolean {
+		return (
+			event.button === 0 &&
+			Math.abs(event.clientX - this.downX) <= CLICK_TOLERANCE_PX &&
+			Math.abs(event.clientY - this.downY) <= CLICK_TOLERANCE_PX
+		);
+	}
+
+	/** Feed the exact release point to the SDK control before it consumes its last hover result. */
+	private refreshLockedViewPick = (event: MouseEvent): void => {
+		if (!this.isViewLocked() || !this.isClick(event)) return;
+		const bounds = this.canvas.getBoundingClientRect();
+		const canvasPos = [event.clientX - bounds.left, event.clientY - bounds.top];
+		const { cameraControl, scene } = this.viewer;
+		const snapped = scene.pick({
+			canvasPos,
+			snapRadius: cameraControl.snapRadius,
+			snapToVertex: cameraControl.snapToVertex,
+			snapToEdge: cameraControl.snapToEdge
+		});
+		const hit = snapped?.snapped
+			? snapped
+			: scene.pick({ canvasPos, pickSurface: true, pickSurfaceNormal: false });
+
+		// In the locked view a surface hit can reach the renderer without reaching the control's
+		// deferred hover handler. Refresh inside capture so the SDK's canvas mouseup sees this hit.
+		if (hit?.worldPos?.every(Number.isFinite)) {
+			cameraControl.fire('hoverSnapOrSurface', hit, true);
+		} else {
+			cameraControl.fire('hoverSnapOrSurfaceOff', { canvasPos }, true);
+		}
+	};
+
 	// Clearing the finished segment is handled here rather than in `measurementStart` alone, because
 	// the SDK's control ignores a click that lands on empty space — and that click must clear too.
 	private onClick = (event: MouseEvent): void => {
-		if (event.button !== 0) return;
-		if (
-			Math.abs(event.clientX - this.downX) > CLICK_TOLERANCE_PX ||
-			Math.abs(event.clientY - this.downY) > CLICK_TOLERANCE_PX
-		) {
-			return; // a camera drag, not a click
-		}
+		if (!this.isClick(event)) return;
 		// The click that placed the second point must not also clear what it just created.
 		if (this.justCompleted) {
 			this.justCompleted = false;

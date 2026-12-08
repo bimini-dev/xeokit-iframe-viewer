@@ -233,7 +233,7 @@ export class ViewerApp {
 			if (this.tool !== 'select') return;
 			this.cb.onCommentMarkerClicked(id, elementId, this.cameraState());
 		});
-		this.measure = new DistanceMeasure(this.viewer, els.canvas);
+		this.measure = new DistanceMeasure(this.viewer, els.canvas, () => this.viewLocked);
 		this.hover = new HoverHighlight(this.viewer, els.canvas, (coords) =>
 			this.viewLocked ? this.pick2D(coords).sceneId : null
 		);
