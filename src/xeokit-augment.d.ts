@@ -15,4 +15,9 @@ declare module '@xeokit/xeokit-sdk' {
 		/** Formats the length label. A documented setter in the SDK's source, absent from its types. */
 		labelStringFormat: (length: number) => string;
 	}
+
+	interface SceneModelTexture {
+		/** The backing WebGL texture is cleared when xeokit destroys it. */
+		texture: { setImage(image: HTMLImageElement): void } | null;
+	}
 }

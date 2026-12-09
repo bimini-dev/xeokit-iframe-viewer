@@ -3,8 +3,10 @@ import { ViewerApp } from './viewer/viewer-app';
 import { ViewerBridge } from './bridge';
 import { applyStaticI18n } from './i18n';
 import type { ModelFormat } from './protocol';
+import { installXktTextureUpload } from './viewer/xkt-textures';
 
 applyStaticI18n();
+installXktTextureUpload();
 
 const canvas = document.getElementById('xeoCanvas') as HTMLCanvasElement;
 const hint = document.getElementById('navHint');
