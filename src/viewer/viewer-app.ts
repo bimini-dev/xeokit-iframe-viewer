@@ -24,7 +24,12 @@ import type {
 } from '../protocol';
 import { navigationHintKey, t } from '../i18n';
 import { HoverHighlight } from './hover';
-import { buildJsonModel, buildXktEntityList, readXktPropertyIdentifiers } from './loaders';
+import {
+	buildJsonModel,
+	buildXktEntityList,
+	readXktPropertyIdentifiers,
+	readXktViewKind
+} from './loaders';
 import { CommentMarkers, type ResolvedMarker } from './markers';
 import { DistanceMeasure } from './measure';
 import type { EntityRecord, ModelData, ModelRecord } from './types';
@@ -47,8 +52,7 @@ const FIT_SCREEN_FILL = 0.92;
 // depth buffer does not z-fight.
 const DEPTH_RANGE = 10000;
 
-// A model counts as 2D when its thinnest axis is this negligible against its largest — a drawing
-// exported to XKT collapses to (near) zero thickness on one axis. Such models open in 2D mode.
+// Used for legacy JSON and for choosing an axis when the user requests a 2D view.
 const FLAT_AXIS_RATIO = 0.01;
 // Index of the world up-axis, and the fallback lock axis for a model that is not flat (top view).
 const WORLD_UP_AXIS = 1;
@@ -313,19 +317,11 @@ export class ViewerApp {
 	/** Index, orient and frame whatever is currently loaded, then report it to the host. */
 	private presentScene(name: string, includeElementProperties = false): void {
 		this.reindex();
-		// Rotate the model into the current up-axis, then fit it. The fit view defines 100% zoom.
-		this.applyUpAxis();
-		// A flat model is a 2D drawing: open it face-on and locked, so a stray drag cannot tip it
-		// edge-on. Flatness survives the up-axis rotation (a permutation), so measuring it here holds
-		// whichever mode we came in with — but adopting `2d` anchors to Y-up, which can re-orient.
-		const flat = detectFlatAxis(this.viewer.scene.aabb);
+		this.updateSceneSao();
 		// A turn corrects one drawing's sheet orientation; it should not follow the next document.
 		this.planTurns = 0;
-		const wasZUp = this.zUp;
-		this.applyMode(flat >= 0 ? '2d' : this.zUp ? '3d-z-up' : '3d-y-up');
-		// Only when the axis actually flipped: assigning `matrix` re-transforms every entity's AABB
-		// even when the value is unchanged.
-		if (this.zUp !== wasZUp) this.applyUpAxis();
+		this.applyMode(this.initialViewMode());
+		if (this.zUp) this.applyUpAxis();
 		// Cut straight to the fit view: the model appears already framed, rather than swinging in
 		// from the camera's start pose.
 		this.reframe(false);
@@ -344,6 +340,16 @@ export class ViewerApp {
 		);
 	}
 
+	/** Honor marked XKT exports and use the original scene bounds for undecided scenes. */
+	private initialViewMode(): ViewMode {
+		if (this.models.some((model) => model.xktViewKind === '3d')) return '3d-y-up';
+		if (this.hasOnlyDrawings() || detectFlatAxis(this.viewer.scene.aabb) >= 0) return '2d';
+
+		// Marked exports are already Y-up. Keep the previous orientation only for unmarked scenes.
+		const preserveZUp = this.zUp && this.models.every((model) => model.xktViewKind === undefined);
+		return preserveZUp ? '3d-z-up' : '3d-y-up';
+	}
+
 	clearModel(): void {
 		this.select(null);
 		this.hover.clear();
@@ -352,7 +358,17 @@ export class ViewerApp {
 		this.measure.clear();
 		for (const m of this.models) m.sm.destroy();
 		this.models = [];
+		this.updateSceneSao();
 		this.reindex();
+	}
+
+	private updateSceneSao(): void {
+		// In a federation, the per-model setting excludes drawings from the SAO pass.
+		this.viewer.scene.sao.enabled = !this.hasOnlyDrawings();
+	}
+
+	private hasOnlyDrawings(): boolean {
+		return this.models.length > 0 && this.models.every((model) => model.xktViewKind === '2d');
 	}
 
 	selectElement(elementId: string | null, memberIds?: string[]): void {
@@ -724,6 +740,7 @@ export class ViewerApp {
 	 * rotation is re-applied, and a stale copy would frame a drawing edge-on.
 	 */
 	private lockAxis(): number {
+		if (this.hasOnlyDrawings()) return WORLD_UP_AXIS;
 		const flat = detectFlatAxis(this.frameAabb());
 		return flat >= 0 ? flat : WORLD_UP_AXIS;
 	}
@@ -1033,7 +1050,6 @@ export class ViewerApp {
 		const uid = ++this.seq;
 		const color = this.nextColor();
 		const built = buildJsonModel(this.viewer.scene, data, uid, color);
-		// Up-axis rotation is applied centrally in presentScene (after reading the un-rotated bounds).
 		this.models.push({
 			uid,
 			hostModelId,
@@ -1047,7 +1063,7 @@ export class ViewerApp {
 		});
 	}
 
-	private loadXkt(
+	private async loadXkt(
 		bytes: ArrayBuffer,
 		name: string,
 		options?: {
@@ -1056,59 +1072,59 @@ export class ViewerApp {
 			propertyIdentifierField?: string;
 		}
 	): Promise<void> {
+		const uid = ++this.seq;
+		const color = this.nextColor();
+		// Federation ids also prefix the model's object ids (`modelId#objectId`).
+		const modelId = options?.hostModelId ?? 'm' + uid;
+		const identifierField = options?.propertyIdentifierField;
+		const xktViewKind = await readXktViewKind(bytes);
+		let identifiersBySet: ReturnType<typeof readXktPropertyIdentifiers> | undefined;
+		const captureIdentifiers = identifierField
+			? (metadata: unknown): unknown => {
+					identifiersBySet = readXktPropertyIdentifiers(metadata, identifierField);
+					return metadata;
+				}
+			: undefined;
+		const params: Parameters<XKTLoaderPlugin['load']>[0] = {
+			id: modelId,
+			xkt: bytes,
+			edges: false,
+			globalizeObjectIds: options?.globalizeObjectIds === true,
+			...(xktViewKind === '2d' ? { dtxEnabled: false, saoEnabled: false } : {}),
+			...(captureIdentifiers ? { loadIntoMetaScene: captureIdentifiers } : {})
+		};
+
+		const sm = await this.loadXktSceneModel(params);
+		const entities = buildXktEntityList(
+			this.viewer.metaScene,
+			this.viewer.scene,
+			sm.id,
+			color,
+			name,
+			identifiersBySet
+		);
+		this.models.push({
+			uid,
+			hostModelId: options?.hostModelId,
+			source: name,
+			sm,
+			xktViewKind,
+			entities,
+			triCount: sm.numTriangles || 0,
+			color,
+			_opacity: 1,
+			_srcKind: 'xkt'
+		});
+	}
+
+	private loadXktSceneModel(params: Parameters<XKTLoaderPlugin['load']>[0]): Promise<SceneModel> {
 		return new Promise((resolve, reject) => {
-			const uid = ++this.seq;
-			const color = this.nextColor();
-			// The host id is the xeokit model id in a federation, so globalizeObjectIds prefixes each
-			// object with that id (`modelId#objectId`) and two files cannot share an element id.
-			const modelId = options?.hostModelId ?? 'm' + uid;
-			const identifierField = options?.propertyIdentifierField;
-			let identifiersBySet: ReturnType<typeof readXktPropertyIdentifiers> | undefined;
-			const captureIdentifiers = identifierField
-				? (metadata: unknown): unknown => {
-						identifiersBySet = readXktPropertyIdentifiers(metadata, identifierField);
-						return metadata;
-					}
-				: undefined;
-			let sm: SceneModel;
-			try {
-				sm = this.xktLoader.load({
-					id: modelId,
-					xkt: bytes,
-					edges: false,
-					globalizeObjectIds: options?.globalizeObjectIds === true,
-					...(captureIdentifiers ? { loadIntoMetaScene: captureIdentifiers } : {})
-				});
-				// Set before streaming starts, or a big model flashes Y-up until 'loaded' fires.
-				if (this.zUp) sm.matrix = ZMAT;
-			} catch (e) {
-				reject(e);
-				return;
-			}
-			sm.on('loaded', () => {
-				// Up-axis rotation is applied on creation above, not here.
-				const entities = buildXktEntityList(
-					this.viewer.metaScene,
-					this.viewer.scene,
-					sm.id,
-					color,
-					name,
-					identifiersBySet
-				);
-				this.models.push({
-					uid,
-					hostModelId: options?.hostModelId,
-					source: name,
-					sm,
-					entities,
-					triCount: sm.numTriangles || 0,
-					color,
-					_opacity: 1,
-					_srcKind: 'xkt'
-				});
-				resolve();
+			const sm = this.xktLoader.load(params);
+			sm.once('loaded', () => resolve(sm));
+			sm.once('error', (msg: string) => {
+				sm.destroy();
+				reject(new Error(msg));
 			});
-			sm.on('error', (msg: string) => reject(new Error(msg)));
 		});
 	}
 
@@ -1152,6 +1168,7 @@ export class ViewerApp {
 		if (this.selectedId && this.index.get(this.selectedId)?.m === m) this.select(null);
 		m.sm.destroy();
 		this.models.splice(i, 1);
+		this.updateSceneSao();
 		this.reindex();
 	}
 
@@ -1535,12 +1552,7 @@ function normalize3(v: number[]): [number, number, number] {
 	return [v[0] / len, v[1] / len, v[2] / len];
 }
 
-/**
- * Index of the world axis a model is flat along, or -1 when it has real extent in all three. This is
- * how a 2D-only model is told apart from a 3D one: both arrive as ordinary XKT, but a drawing has
- * (near) zero thickness on one axis. Only the opening mode rides on this — the host can switch modes,
- * so a misjudged model is always recoverable.
- */
+/** Find the camera axis for a thin model when the orientation is unknown. */
 function detectFlatAxis(aabb: number[]): number {
 	const ext = [aabb[3] - aabb[0], aabb[4] - aabb[1], aabb[5] - aabb[2]];
 	const span = Math.max(ext[0], ext[1], ext[2]);

@@ -4,6 +4,7 @@ import type { SceneModel } from '@xeokit/xeokit-sdk';
 import type { ElementProperty } from '../protocol';
 
 export type SrcKind = 'json' | 'xkt';
+export type XktViewKind = '2d' | '3d';
 
 export interface EntityRecord {
 	id: string;
@@ -36,6 +37,7 @@ export interface ModelRecord {
 	// xeokit model handle. XKTLoaderPlugin returns a VBOSceneModel (a SceneModel subclass), so
 	// SceneModel covers both the JSON (SceneModel) and XKT (VBOSceneModel) load paths.
 	sm: SceneModel;
+	xktViewKind?: XktViewKind;
 	entities: EntityRecord[];
 	triCount: number;
 	color: number[];

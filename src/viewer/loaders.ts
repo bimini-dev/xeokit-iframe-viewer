@@ -3,7 +3,7 @@
 
 import { SceneModel, type MetaScene, type Scene } from '@xeokit/xeokit-sdk';
 import type { ElementProperty } from '../protocol';
-import type { BuiltModel, EntityRecord, ModelData } from './types';
+import type { BuiltModel, EntityRecord, ModelData, XktViewKind } from './types';
 
 // ── Plain JSON model ─────────────────────────────────────────────────────────
 export function buildJsonModel(
@@ -85,6 +85,85 @@ interface XktMetadata {
 	}[];
 }
 
+const XKT_METADATA_LAYOUT_VERSION = 12;
+const XKT_VERSION_MASK = 0x7fff_ffff;
+const XKT_COMPRESSED_FLAG = 0x8000_0000;
+const HEADER_WORD_BYTES = Uint32Array.BYTES_PER_ELEMENT;
+const METADATA_LENGTH_WORD = 2;
+const VIEW_KIND_PREFIX_BYTES = 128;
+const MAX_COMPRESSED_PREFIX_BYTES = 1024;
+const COMPRESSED_CHUNK_BYTES = 64;
+const XKT_VIEW_KIND_METADATA_KEY = 'rbcdeViewKind';
+const VIEW_KIND_FIRST_MEMBER = new RegExp(
+	String.raw`^\s*\{\s*"${XKT_VIEW_KIND_METADATA_KEY}"\s*:\s*"(2d|3d)"\s*[,}]`,
+	'i'
+);
+
+/** Read the first root metadata member so xeokit can choose a renderer before loading geometry. */
+export async function readXktViewKind(bytes: ArrayBuffer): Promise<XktViewKind | undefined> {
+	if (bytes.byteLength < (METADATA_LENGTH_WORD + 1) * HEADER_WORD_BYTES) return undefined;
+	const header = new DataView(bytes);
+	const version = header.getUint32(0, true);
+	if ((version & XKT_VERSION_MASK) !== XKT_METADATA_LAYOUT_VERSION) return undefined;
+
+	const compressed = (version & XKT_COMPRESSED_FLAG) !== 0;
+	const length = header.getUint32(METADATA_LENGTH_WORD * HEADER_WORD_BYTES, true);
+	const offsetOrBlockCount = header.getUint32(HEADER_WORD_BYTES, true);
+	// Metadata is the first block. The compressed header has a length per block; the
+	// uncompressed header supplies the absolute offset of each block alongside its length.
+	const offset = compressed ? (offsetOrBlockCount + 2) * HEADER_WORD_BYTES : offsetOrBlockCount;
+	if (
+		offset < (METADATA_LENGTH_WORD + 1) * HEADER_WORD_BYTES ||
+		offset + length > bytes.byteLength
+	) {
+		return undefined;
+	}
+
+	try {
+		const limit = compressed ? MAX_COMPRESSED_PREFIX_BYTES : VIEW_KIND_PREFIX_BYTES;
+		const input = new Uint8Array(bytes, offset, Math.min(length, limit));
+		const prefix = compressed ? await inflateMetadataPrefix(input) : input;
+		const kind = VIEW_KIND_FIRST_MEMBER.exec(new TextDecoder().decode(prefix))?.[1]?.toLowerCase();
+		return kind === '2d' || kind === '3d' ? kind : undefined;
+	} catch {
+		// Leave XKT parsing and error reporting to the geometry loader.
+		return undefined;
+	}
+}
+
+/** Stop after the prefix and leave the full compressed metadata for xeokit. */
+async function inflateMetadataPrefix(bytes: Uint8Array<ArrayBuffer>): Promise<Uint8Array> {
+	let offset = 0;
+	const input = new ReadableStream<Uint8Array<ArrayBuffer>>({
+		pull(controller): void {
+			if (offset === bytes.byteLength) {
+				controller.close();
+				return;
+			}
+			const chunk = bytes.subarray(offset, offset + COMPRESSED_CHUNK_BYTES);
+			offset += chunk.byteLength;
+			controller.enqueue(chunk);
+		}
+	});
+	const reader = input.pipeThrough(new DecompressionStream('deflate')).getReader();
+	const prefix = new Uint8Array(VIEW_KIND_PREFIX_BYTES);
+	let written = 0;
+	try {
+		while (written < prefix.byteLength) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			const chunk = value.subarray(0, prefix.byteLength - written);
+			prefix.set(chunk, written);
+			written += chunk.byteLength;
+		}
+	} catch {
+		// A capped zlib stream may end before its trailer even when it yielded a usable prefix.
+	} finally {
+		await reader.cancel().catch(() => undefined);
+	}
+	return prefix.subarray(0, written);
+}
+
 /** Capture the requested field before xeokit converts the embedded records to Property instances. */
 export function readXktPropertyIdentifiers(
 	metadata: unknown,
@@ -118,8 +197,7 @@ export function buildXktEntityList(
 ): EntityRecord[] {
 	const metaModel = metaScene.metaModels[smId];
 	const metaObjs = metaModel ? Object.values(metaModel.metaObjects) : [];
-	// The XKT root keeps the source CAD name, often a generic converter name such as
-	// "autocad_3d_model". The host name is the document these elements belong to.
+	// Use the host document name for the root label instead of the exporter label.
 	const modelLabel: string = modelName.trim();
 	const rootIds = new Set<string>((metaModel?.rootMetaObjects ?? []).map((root) => root.id));
 	const entities: EntityRecord[] = [];
