@@ -131,6 +131,16 @@ export async function readXktViewKind(bytes: ArrayBuffer): Promise<XktViewKind |
 	}
 }
 
+/** Reads the view kind once the SDK has decoded files without a readable metadata prefix. */
+export function readEmbeddedXktViewKind(metadata: unknown): XktViewKind | undefined {
+	if (!metadata || typeof metadata !== 'object' || !(XKT_VIEW_KIND_METADATA_KEY in metadata)) {
+		return undefined;
+	}
+	const value: unknown = metadata[XKT_VIEW_KIND_METADATA_KEY];
+	const kind: string | undefined = typeof value === 'string' ? value.toLowerCase() : undefined;
+	return kind === '2d' || kind === '3d' ? kind : undefined;
+}
+
 /** Stop after the prefix and leave the full compressed metadata for xeokit. */
 async function inflateMetadataPrefix(bytes: Uint8Array<ArrayBuffer>): Promise<Uint8Array> {
 	let offset = 0;

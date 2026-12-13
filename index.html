@@ -14,7 +14,72 @@
 		<link rel="stylesheet" href="/src/styles.css" />
 	</head>
 	<body>
-		<canvas id="xeoCanvas"></canvas>
+		<canvas id="xeoCanvas" tabindex="-1"></canvas>
+
+		<div id="sceneElementMenu" class="scene-element-menu" popover role="menu">
+			<div class="scene-element-menu-heading" role="presentation" data-menu-heading>
+				<div class="scene-element-menu-title" data-menu-title></div>
+				<div class="scene-element-menu-type" data-menu-type hidden></div>
+			</div>
+			<button type="button" role="menuitem" tabindex="-1" data-action="isolate">
+				<svg viewBox="0 0 24 24" aria-hidden="true">
+					<path
+						d="M4 8V6a2 2 0 0 1 2-2h2m8 0h2a2 2 0 0 1 2 2v2m0 8v2a2 2 0 0 1-2 2h-2m-8 0H6a2 2 0 0 1-2-2v-2"
+					/>
+					<circle cx="12" cy="12" r="3" />
+				</svg>
+				<span data-i18n="sceneMenu.isolate"></span>
+			</button>
+			<button type="button" role="menuitem" tabindex="-1" data-action="hide">
+				<svg viewBox="0 0 24 24" aria-hidden="true">
+					<path
+						d="m2 2 20 20M6.7 6.7C3.9 8.5 2 12 2 12s3.6 7 10 7a10 10 0 0 0 5.3-1.7M10.7 5.1A11 11 0 0 1 12 5c6.4 0 10 7 10 7a16 16 0 0 1-2.1 2.9M9.9 9.9a3 3 0 0 0 4.2 4.2"
+					/>
+				</svg>
+				<span data-i18n="sceneMenu.hide"></span>
+			</button>
+			<button type="button" role="menuitem" tabindex="-1" data-action="note" hidden>
+				<svg viewBox="0 0 24 24" aria-hidden="true">
+					<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2zM9 10h6m-3-3v6" />
+				</svg>
+				<span data-i18n="sceneMenu.note"></span>
+			</button>
+			<div
+				class="scene-element-menu-separator"
+				role="separator"
+				data-menu-reset-separator
+				hidden
+			></div>
+			<button
+				type="button"
+				role="menuitem"
+				tabindex="-1"
+				data-action="clearIsolation"
+				data-menu-reset
+				hidden
+			>
+				<svg viewBox="0 0 24 24" aria-hidden="true">
+					<path
+						d="M4 8V6a2 2 0 0 1 2-2h2m8 0h2a2 2 0 0 1 2 2v2m0 8v2a2 2 0 0 1-2 2h-2m-8 0H6a2 2 0 0 1-2-2v-2m6-6 4 4m0-4-4 4"
+					/>
+				</svg>
+				<span data-i18n="sceneMenu.clearIsolation"></span>
+			</button>
+			<button
+				type="button"
+				role="menuitem"
+				tabindex="-1"
+				data-action="restoreHiddenElements"
+				data-menu-reset
+				hidden
+			>
+				<svg viewBox="0 0 24 24" aria-hidden="true">
+					<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z" />
+					<circle cx="12" cy="12" r="3" />
+				</svg>
+				<span data-i18n="sceneMenu.restoreHiddenElements"></span>
+			</button>
+		</div>
 
 		<button
 			class="about-fab"

@@ -5,5 +5,13 @@
 	"hintLocked": "Pohled je zamčený | Pravé — posouvat | Kolečko — zoom | Ctrl+kolečko — jemný zoom",
 	"hintTouch": "1 prst — otáčet | 2 prsty — posouvat | Sevření prstů — zoom",
 	"hintLockedTouch": "Pohled je zamčený | 1 prst — posouvat | Sevření prstů — zoom",
-	"marker.showComment": "Zobrazit poznámku"
+	"marker.showComment": "Zobrazit poznámku",
+	"sceneMenu.label": "Akce prvku {0}",
+	"sceneMenu.resetLabel": "Režim skrytí / izolace",
+	"sceneMenu.isolate": "Izolovat prvek",
+	"sceneMenu.endIsolation": "Zrušit izolaci prvku",
+	"sceneMenu.hide": "Skrýt prvek",
+	"sceneMenu.note": "Poznámka k prvku",
+	"sceneMenu.clearIsolation": "Zrušit izolaci",
+	"sceneMenu.restoreHiddenElements": "Zobrazit skryté prvky"
 }

@@ -5,5 +5,13 @@
 	"hintLocked": "View locked | Right — pan | Wheel — zoom | Ctrl+wheel — fine zoom",
 	"hintTouch": "One finger — rotate | Two fingers — pan | Pinch — zoom",
 	"hintLockedTouch": "View locked | One finger — pan | Pinch — zoom",
-	"marker.showComment": "Show note"
+	"marker.showComment": "Show note",
+	"sceneMenu.label": "Element actions for {0}",
+	"sceneMenu.resetLabel": "Hide / isolation mode",
+	"sceneMenu.isolate": "Isolate element",
+	"sceneMenu.endIsolation": "Stop isolating element",
+	"sceneMenu.hide": "Hide element",
+	"sceneMenu.note": "Add note to element",
+	"sceneMenu.clearIsolation": "Clear isolation",
+	"sceneMenu.restoreHiddenElements": "Show hidden elements"
 }

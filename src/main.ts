@@ -10,11 +10,12 @@ installXktTextureUpload();
 
 const canvas = document.getElementById('xeoCanvas') as HTMLCanvasElement;
 const hint = document.getElementById('navHint');
+const elementMenu = document.getElementById('sceneElementMenu') as HTMLElement;
 
 const bridge: { ref?: ViewerBridge } = {};
 
 const app = new ViewerApp(
-	{ canvas, hint },
+	{ canvas, hint, elementMenu },
 	{
 		onModelLoaded: (name, elements, aabb, viewMode, includeElementProperties) =>
 			bridge.ref?.emit({
@@ -35,10 +36,13 @@ const app = new ViewerApp(
 				camera,
 				instanceGuid
 			}),
+		onSceneMenuAction: (message) => bridge.ref?.emit(message),
+		onSectionCutChanged: (message) => bridge.ref?.emit(message),
 		onCommentMarkerClicked: (id, elementId, camera) =>
 			bridge.ref?.emit({ type: 'commentMarkerClicked', id, elementId, camera }),
 		onNotePlaced: (mode, elementId, label, worldPos, camera) =>
 			bridge.ref?.emit({ type: 'notePlaced', mode, elementId, label, worldPos, camera }),
+		onNotePlacementCancelled: () => bridge.ref?.emit({ type: 'notePlacementCancelled' }),
 		onCameraChanged: (camera) => bridge.ref?.emit({ type: 'cameraChanged', camera }),
 		onZoomChanged: (percent) => bridge.ref?.emit({ type: 'zoomChanged', percent })
 	}

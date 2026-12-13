@@ -7,9 +7,10 @@ import {
 	DirLight,
 	AmbientLight,
 	XKTLoaderPlugin,
-	type SceneModel
+	type SceneModel,
+	type SceneModelEntity
 } from '@xeokit/xeokit-sdk';
-import { DEFAULT_VIEW_MODE } from '../protocol';
+import { DEFAULT_VIEW_MODE, DEFAULT_VIEWER_APPEARANCE } from '../protocol';
 import type {
 	CameraState,
 	CommentMarker,
@@ -18,21 +19,40 @@ import type {
 	FederationModel,
 	ModelFormat,
 	ModelUnit,
+	SceneMenuActionMessage,
+	SectionCutChangedMessage,
+	SectionCutCommand,
 	ViewMode,
+	ViewerAppearance,
+	ViewerCategoryPresentation,
 	ViewerTool,
 	ZoomDirection
 } from '../protocol';
 import { navigationHintKey, t } from '../i18n';
+import { ElementContextMenu } from './element-context-menu';
+import { GroundGrid, isLightBackground } from './ground-grid';
 import { HoverHighlight } from './hover';
+import { loadIndexedXkt } from './indexed-xkt-decode';
 import {
 	buildJsonModel,
 	buildXktEntityList,
+	readEmbeddedXktViewKind,
 	readXktPropertyIdentifiers,
 	readXktViewKind
 } from './loaders';
 import { CommentMarkers, type ResolvedMarker } from './markers';
 import { DistanceMeasure } from './measure';
-import type { EntityRecord, ModelData, ModelRecord } from './types';
+import { applyNativeOpacityFactor } from './native-opacity';
+import { findHorizontalFaceBoundary } from './section-face-boundary';
+import type { SectionFace } from './section-geometry';
+import { SectionTool } from './section-tool';
+import { SupplementalModels } from './supplemental-models';
+import type { EntityRecord, ModelData, ModelRecord, XktViewKind } from './types';
+
+const MAX_TRANSPARENCY_PERCENT = 100;
+const NOTE_CONTEXT_OPACITY = 0.75;
+const SUPPLEMENTAL_3D_REQUIRED = 'Supplemental XKT must contain a 3D model.';
+type CategoryPresentation = Omit<ViewerCategoryPresentation, 'elementIds'>;
 
 // Progressive zoom: each toolbar click / wheel notch scales the camera distance by this factor
 // (≈10% of the current zoom level, so it moves fast at high magnification). MIN is the zoom-out floor.
@@ -52,7 +72,7 @@ const FIT_SCREEN_FILL = 0.92;
 // depth buffer does not z-fight.
 const DEPTH_RANGE = 10000;
 
-// Used for legacy JSON and for choosing an axis when the user requests a 2D view.
+// Used to classify unmarked geometry and to choose an axis when the user requests a 2D view.
 const FLAT_AXIS_RATIO = 0.01;
 // Index of the world up-axis, and the fallback lock axis for a model that is not flat (top view).
 const WORLD_UP_AXIS = 1;
@@ -68,6 +88,10 @@ const FLIGHT_SECONDS = 0.5;
 // MouseEvent.buttons bit flags (which buttons are held, as opposed to which one fired the event).
 const MOUSE_LEFT = 1;
 const MOUSE_RIGHT = 2;
+// MouseEvent.button identifies the button that fired the event, independent of the buttons mask.
+const PRIMARY_MOUSE_BUTTON = 0;
+const SECONDARY_MOUSE_BUTTON = 2;
+const RIGHT_CLICK_TOLERANCE_PX = 4;
 
 // Click tolerance for the 2D fallback pick, in pixels. Generous on purpose: a drawing's lines are a
 // pixel wide, so an exact hit test would be unusable with a mouse.
@@ -107,6 +131,8 @@ export interface ViewerAppCallbacks {
 		camera?: CameraState,
 		instanceGuid?: string
 	) => void;
+	onSceneMenuAction: (message: SceneMenuActionMessage) => void;
+	onSectionCutChanged: (message: SectionCutChangedMessage) => void;
 	onCommentMarkerClicked: (id: string, elementId: string | null, camera: CameraState) => void;
 	onNotePlaced: (
 		mode: 'element' | 'point',
@@ -115,6 +141,7 @@ export interface ViewerAppCallbacks {
 		worldPos: [number, number, number] | undefined,
 		camera: CameraState
 	) => void;
+	onNotePlacementCancelled: () => void;
 	onCameraChanged: (camera: CameraState) => void;
 	onZoomChanged: (percent: number) => void;
 }
@@ -128,10 +155,17 @@ interface CameraPose {
 
 export interface ViewerAppElements {
 	// The in-iframe tree/info/stat panel was removed — the host renders an equivalent outside the
-	// iframe. The viewer runs headless: canvas + postMessage only.
+	// iframe. The viewer owns the canvas and the overlays that respond to its pointer events.
 	canvas: HTMLCanvasElement;
+	elementMenu: HTMLElement;
 	// The navigation hint overlay, retitled when the view lock takes rotation away.
 	hint?: HTMLElement | null;
+}
+
+interface IndexedModelAttempt {
+	modelId: string;
+	controller: AbortController;
+	uid?: number;
 }
 
 export class ViewerApp {
@@ -140,13 +174,31 @@ export class ViewerApp {
 	private markers: CommentMarkers;
 	private measure: DistanceMeasure;
 	private hover: HoverHighlight;
+	private elementMenu: ElementContextMenu;
+	private readonly sectionTool: SectionTool;
+	private readonly groundGrid: GroundGrid;
+	private appearance: Readonly<ViewerAppearance> = DEFAULT_VIEWER_APPEARANCE;
+	private sceneElementActionsEnabled: boolean = false;
+	private mouseUpButton: number = PRIMARY_MOUSE_BUTTON;
+	private primaryCanvasRelease: boolean = false;
 	// What a click does. While measuring, element picking (and the comment pins) stay out of the way
 	// so a measurement click never doubles as a selection.
 	private tool: ViewerTool = 'select';
 
 	private models: ModelRecord[] = [];
+	private readonly supplementalModels = new SupplementalModels(
+		(bytes, signal) => this.loadHiddenSupplementalXkt(bytes, signal),
+		() => this.viewer.scene.glRedraw()
+	);
+	private documentFederationReady = false;
+	private sceneLoad: AbortController | null = null;
+	private readonly indexedAttempts = new Map<string, IndexedModelAttempt>();
+	private readonly xktByModel = new WeakMap<SceneModel, ArrayBuffer>();
 	private index = new Map<string, { e: EntityRecord; m: ModelRecord }>(); // sceneId → …
 	private elemToScene = new Map<string, string>(); // elementId → sceneId
+	private hiddenSceneIds = new Set<string>();
+	private categoryPresentation = new Map<string, CategoryPresentation>();
+	private isolating = false;
 	private selectedId: string | null = null;
 	// Scene objects currently highlighted for the selection. One for a leaf; the whole geometric
 	// subtree for a group selection driven from the host's model tree.
@@ -194,6 +246,7 @@ export class ViewerApp {
 			saoEnabled: true,
 			backgroundColor: [1, 1, 1]
 		});
+		this.groundGrid = new GroundGrid(this.viewer.scene);
 
 		this.viewer.scene.clearLights();
 		new AmbientLight(this.viewer.scene, { color: [1, 1, 1], intensity: 0.3 });
@@ -231,24 +284,68 @@ export class ViewerApp {
 		// Always Y-up: ZMAT maps Z-up source data into xeokit's Y-up world (matches camera.worldUp).
 		this.viewer.camera.up = [0, 1, 0];
 
+		this.hover = new HoverHighlight(
+			this.viewer,
+			els.canvas,
+			(coords) => (this.viewLocked ? this.pick2D(coords).sceneId : null),
+			(sceneId) => this.canAnchorNote(sceneId)
+		);
+		this.sectionTool = new SectionTool({
+			canvas: els.canvas,
+			viewer: this.viewer,
+			hover: this.hover,
+			getVisibleBounds: () =>
+				combineAabbs(
+					Object.values(this.viewer.scene.visibleObjects).filter((object) => object.clippable)
+				),
+			pickSurface: (canvasPos) =>
+				this.supplementalModels.withSurfacePicking(() =>
+					this.viewer.scene.pick({ canvasPos, pickSurface: true, pickSurfaceNormal: true })
+				),
+			getHorizontalBoundary: (id, face, signal) => this.getHorizontalBoundary(id, face, signal),
+			onChanged: cb.onSectionCutChanged
+		});
 		this.markers = new CommentMarkers(this.viewer, (id, elementId) => {
 			// Only the select tool opens a pin: while measuring or placing a note, a click on a pin is
 			// meant for that tool, not for the thread behind the pin.
 			if (this.tool !== 'select') return;
+			this.sectionTool.pauseForNote();
 			this.cb.onCommentMarkerClicked(id, elementId, this.cameraState());
 		});
 		this.measure = new DistanceMeasure(this.viewer, els.canvas, () => this.viewLocked);
-		this.hover = new HoverHighlight(this.viewer, els.canvas, (coords) =>
-			this.viewLocked ? this.pick2D(coords).sceneId : null
+		this.elementMenu = new ElementContextMenu(els.elementMenu, cb.onSceneMenuAction, () =>
+			this.hover.endMenuPreview()
 		);
 
 		this.initCanvas();
 		this.initPan();
+		this.initSceneElementMenu();
 		this.initPicking();
 		this.initCameraEvents();
 	}
 
 	// ── Public API (called by the bridge) ──────────────────────────────────────
+
+	/** Offer only the scene actions the embedding host handles. */
+	setSceneMenuEnabled(elementActions: boolean, resetActions: boolean): void {
+		this.sceneElementActionsEnabled = elementActions;
+		if (!elementActions) this.elementMenu.close();
+		this.elementMenu.setResetActionsEnabled(elementActions && resetActions);
+	}
+
+	setSceneNoteActionsEnabled(enabled: boolean): void {
+		this.elementMenu.setNoteActionsEnabled(enabled);
+	}
+
+	applySectionCutCommand(command: SectionCutCommand): void {
+		if (!command) return;
+		if ((command.action === 'open' || command.action === 'reset') && this.canCutScene()) {
+			this.cancelNotePlacement();
+			this.setTool('select');
+			this.elementMenu.close();
+		}
+		this.sectionTool.command(command);
+	}
 
 	async loadModel(
 		bytes: ArrayBuffer,
@@ -257,26 +354,21 @@ export class ViewerApp {
 		options: { includeElementProperties?: boolean; propertyIdentifierField?: string } = {}
 	): Promise<void> {
 		const { includeElementProperties = false, propertyIdentifierField } = options;
-		// A model paints progressively as it streams, under whatever camera is current — so it would show
-		// up at the wrong size and jump once framing arrives. Hold the canvas back until it is framed.
-		// `visibility` rather than `display`, so the canvas keeps its layout box and the ResizeObserver
-		// is not woken for nothing.
-		this.els.canvas.style.visibility = 'hidden';
+		const signal = this.beginSceneLoad();
 		try {
-			// This embedded viewer shows a single model per document, so each host loadModel replaces the
-			// previous scene. Without this, a re-sent loadModel (e.g. the host refetching the file and
-			// handing us a new `src` buffer) would stack a duplicate model in the tree.
-			this.clearModel();
 			if (format === 'xkt') {
 				await this.loadXkt(bytes, name, {
-					propertyIdentifierField: includeElementProperties ? propertyIdentifierField : undefined
+					propertyIdentifierField: includeElementProperties ? propertyIdentifierField : undefined,
+					signal
 				});
 			} else await this.loadJson(bytes, name);
+			if (signal.aborted) return;
 			this.presentScene(name, includeElementProperties);
+			this.documentFederationReady = format === 'xkt' && !this.viewLocked;
 		} catch (e: unknown) {
-			this.cb.onLoadError(e instanceof Error ? e.message : String(e));
+			if (!signal.aborted) this.cb.onLoadError(e instanceof Error ? e.message : String(e));
 		} finally {
-			this.els.canvas.style.visibility = '';
+			this.finishSceneLoad(signal);
 		}
 	}
 
@@ -290,28 +382,144 @@ export class ViewerApp {
 		options: { includeElementProperties?: boolean; propertyIdentifierField?: string } = {}
 	): Promise<void> {
 		const { includeElementProperties = false, propertyIdentifierField } = options;
-		this.els.canvas.style.visibility = 'hidden';
+		const signal = this.beginSceneLoad();
 		try {
-			this.clearModel();
 			for (const model of models) {
+				if (signal.aborted) return;
 				if (model.format === 'xkt') {
 					await this.loadXkt(model.bytes, model.name, {
 						hostModelId: model.modelId,
 						globalizeObjectIds: true,
-						propertyIdentifierField: includeElementProperties ? propertyIdentifierField : undefined
+						propertyIdentifierField: includeElementProperties ? propertyIdentifierField : undefined,
+						signal
 					});
 				} else {
 					await this.loadJson(model.bytes, model.name, model.modelId);
 				}
 			}
+			if (signal.aborted) return;
 			const name = models.map((model) => model.name).join(', ');
 			this.presentScene(name, includeElementProperties);
 		} catch (e: unknown) {
-			this.clearModel();
-			this.cb.onLoadError(e instanceof Error ? e.message : String(e));
+			if (!signal.aborted) {
+				this.clearModel();
+				this.cb.onLoadError(e instanceof Error ? e.message : String(e));
+			}
 		} finally {
-			this.els.canvas.style.visibility = '';
+			this.finishSceneLoad(signal);
 		}
+	}
+
+	/** Replace the scene and hold the canvas until the new primary model is framed. */
+	private beginSceneLoad(): AbortSignal {
+		this.clearModel();
+		this.sceneLoad = new AbortController();
+		// Keep the canvas's layout box for ResizeObserver while the current camera is stale.
+		this.els.canvas.style.visibility = 'hidden';
+		return this.sceneLoad.signal;
+	}
+
+	private finishSceneLoad(signal: AbortSignal): void {
+		if (this.sceneLoad?.signal !== signal) return;
+		this.sceneLoad = null;
+		this.els.canvas.style.visibility = '';
+		this.sectionTool.setAvailable(this.canCutScene());
+	}
+
+	private canCutScene(): boolean {
+		return (
+			this.sceneLoad === null &&
+			!this.viewLocked &&
+			// Batched XKT meshes can render while SceneModel.numTriangles remains zero.
+			this.models.some(
+				(model) => model.xktViewKind !== '2d' && Object.keys(model.sm.objects).length > 0
+			)
+		);
+	}
+
+	/** Add display-only geometry without reindexing elements, fitting, or changing the primary scene. */
+	loadSupplementalModel(modelId: string, bytes: ArrayBuffer): Promise<'loaded' | 'canceled'> {
+		if (!this.documentFederationReady) {
+			return Promise.reject(new Error('A 3D document preview must be loaded first.'));
+		}
+		return this.supplementalModels.load(modelId, bytes);
+	}
+
+	removeSupplementalModel(modelId: string): void {
+		this.supplementalModels.remove(modelId);
+		this.sectionTool.presentationChanged();
+	}
+
+	/** Append a selectable XKT while keeping the existing scene, camera and selection. */
+	async loadIndexedModel(
+		attemptId: string,
+		modelId: string,
+		name: string,
+		bytes: ArrayBuffer,
+		propertyIdentifierField?: string
+	): Promise<ElementDescriptor[] | null> {
+		if (
+			!attemptId ||
+			!modelId ||
+			this.sceneLoad ||
+			(this.models.length > 0 && !this.documentFederationReady && !this.indexedAttempts.size) ||
+			this.indexedAttempts.has(attemptId) ||
+			Array.from(this.indexedAttempts.values()).some((attempt) => attempt.modelId === modelId) ||
+			Object.hasOwn(this.viewer.scene.models, modelId)
+		) {
+			throw new Error('Invalid indexed model load.');
+		}
+		const attempt: IndexedModelAttempt = { modelId, controller: new AbortController() };
+		this.indexedAttempts.set(attemptId, attempt);
+		try {
+			const model: ModelRecord | null = await this.loadXkt(bytes, name, {
+				hostModelId: modelId,
+				globalizeObjectIds: true,
+				propertyIdentifierField,
+				initiallyHidden: true,
+				signal: attempt.controller.signal
+			});
+			if (!model || attempt.controller.signal.aborted) return null;
+			attempt.uid = model.uid;
+			if (!Object.keys(model.sm.objects).length) throw new Error('The XKT contains no geometry.');
+			if (this.zUp) model.sm.matrix = ZMAT;
+			this.reindex();
+			this.updateSceneSao();
+			return this.elementDescriptors(true, [model]);
+		} catch (error: unknown) {
+			if (attempt.controller.signal.aborted) return null;
+			this.removeIndexedModel(attemptId);
+			// A synchronous SDK parse error may leave a scene object before a record exists.
+			this.viewer.scene.models[modelId]?.destroy();
+			throw error;
+		}
+	}
+
+	removeIndexedModel(attemptId: string): void {
+		const attempt: IndexedModelAttempt | undefined = this.indexedAttempts.get(attemptId);
+		if (!attempt) return;
+		this.indexedAttempts.delete(attemptId);
+		attempt.controller.abort();
+		if (attempt.uid !== undefined) this.removeModel(attempt.uid);
+		this.sectionTool.setAvailable(this.canCutScene());
+		this.sectionTool.presentationChanged();
+	}
+
+	fitIndexedModels(): ViewMode {
+		if (
+			this.documentFederationReady ||
+			!this.indexedAttempts.size ||
+			!this.models.some((model) => model._visible !== false)
+		) {
+			return this.mode;
+		}
+		this.planTurns = 0;
+		this.applyMode(this.initialViewMode());
+		this.applyUpAxis();
+		this.reframe(false);
+		this.sectionTool.setAvailable(this.canCutScene());
+		this.viewer.scene.render();
+		return this.mode;
 	}
 
 	/** Index, orient and frame whatever is currently loaded, then report it to the host. */
@@ -351,6 +559,18 @@ export class ViewerApp {
 	}
 
 	clearModel(): void {
+		this.groundGrid.hide();
+		this.sectionTool.setAvailable(false);
+		this.sceneLoad?.abort();
+		this.sceneLoad = null;
+		for (const attempt of this.indexedAttempts.values()) attempt.controller.abort();
+		this.indexedAttempts.clear();
+		this.els.canvas.style.visibility = '';
+		this.documentFederationReady = false;
+		this.supplementalModels.clear();
+		this.elementMenu.close();
+		this.elementMenu.setIsolation(false, []);
+		this.elementMenu.setHasHiddenElements(false);
 		this.select(null);
 		this.hover.clear();
 		this.markers.clear();
@@ -358,6 +578,9 @@ export class ViewerApp {
 		this.measure.clear();
 		for (const m of this.models) m.sm.destroy();
 		this.models = [];
+		this.hiddenSceneIds.clear();
+		this.categoryPresentation.clear();
+		this.isolating = false;
 		this.updateSceneSao();
 		this.reindex();
 	}
@@ -405,6 +628,7 @@ export class ViewerApp {
 		if (!wanted) return undefined;
 		for (const model of this.models) {
 			if (modelId && model.hostModelId !== modelId) continue;
+			if (!modelId && this.documentFederationReady && model.hostModelId) continue;
 			for (const entity of model.entities) {
 				const guid = readInstanceGuid(entity.properties)?.toLowerCase();
 				if (guid === wanted) return entity;
@@ -450,16 +674,18 @@ export class ViewerApp {
 	}
 
 	/** Map host element ids to the scene-object ids that actually carry geometry. */
-	private resolveSceneObjects(elementIds: string[]): string[] {
+	private resolveSceneObjects(elementIds: readonly string[]): string[] {
 		const out: string[] = [];
 		for (const id of elementIds) {
 			const sceneId = this.elemToScene.get(id) ?? id;
-			if (this.viewer.scene.objects[sceneId]) out.push(sceneId);
+			const object = this.viewer.scene.objects[sceneId];
+			if (object && !this.supplementalModels.hasObject(object)) out.push(sceneId);
 		}
 		return out;
 	}
 
 	setCamera(camera: CameraState): void {
+		this.sectionTool.pauseForNote();
 		// The host stores camera state canonical; rotate into the current world space before flying.
 		const eye = toWorldVec(camera.eye, this.zUp);
 		const look = toWorldVec(camera.look, this.zUp);
@@ -497,10 +723,12 @@ export class ViewerApp {
 		const factor = fine ? FINE_ZOOM_STEP_FACTOR : ZOOM_STEP_FACTOR;
 		const next = dist * (direction === 'in' ? 1 / factor : factor);
 		// Never zoom out past the floor (largest allowed distance = fitDistance / (MIN%/100)).
-		this.setCameraDistance(
-			Math.min(next, (this.fitDistance * 100) / MIN_ZOOM_PCT),
-			canvasPos ? this.pointerTarget(canvasPos) : undefined
-		);
+		const target = Math.min(next, (this.fitDistance * 100) / MIN_ZOOM_PCT);
+		if (target === dist) return;
+		// Drag and wheel input both update the pose directly. Xeokit computes the new view on its
+		// next tick, so wheel input needs no separate animation or trailing redraws.
+		if (canvasPos) this.viewer.cameraFlight.stop();
+		this.setCameraDistance(target, canvasPos ? this.pointerTarget(canvasPos) : undefined);
 	}
 
 	/** Live eye→look distance. */
@@ -624,24 +852,32 @@ export class ViewerApp {
 	}
 
 	/**
-	 * Isolate the given elements (and their resolved geometry) by X-raying everything else to
-	 * barely-visible; pass `null`/empty to clear the isolation and reveal all objects again.
+	 * X-ray model objects outside the given isolation set. An empty set restores their appearance.
+	 * Update even invisible objects so showing an element or model preserves the active isolation.
 	 */
-	isolateElements(elementIds: string[] | null): void {
+	isolateElements(elementIds: string[] | null, activeTargetIds: string[] = []): void {
+		const isolationActive: boolean = (elementIds?.length ?? 0) > 0;
+		this.elementMenu.setIsolation(isolationActive, activeTargetIds);
 		const scene = this.viewer.scene;
-		const visibleIds = this.visibleObjectIds();
-		const keep = elementIds && elementIds.length ? this.resolveSceneObjects(elementIds) : [];
-		const visible = new Set(visibleIds);
-		const keepVisible = keep.filter((id) => visible.has(id));
-		if (!keepVisible.length) {
-			// Nothing to keep (clear request, or a group with no resolvable geometry) — reveal all
-			// rather than X-raying the whole scene.
+		const isolatedIds = new Set(this.resolveSceneObjects(elementIds ?? []));
+		if (isolatedIds.size === 0) {
 			if (scene.xrayedObjectIds.length) scene.setObjectsXRayed(scene.xrayedObjectIds, false);
-			return;
+		} else {
+			scene.setObjectsXRayed(
+				scene.objectIds.filter(
+					(id) => !isolatedIds.has(id) && !this.supplementalModels.hasObject(scene.objects[id])
+				),
+				true
+			);
+			scene.setObjectsXRayed([...isolatedIds], false);
 		}
-		// Hidden models stay hidden; X-ray only what the host currently has switched on.
-		scene.setObjectsXRayed(visibleIds, true);
-		scene.setObjectsXRayed(keepVisible, false);
+
+		// X-ray handles the ghost pass. Restore native material alpha during isolation, then
+		// reapply the sliders on exit. Hard hides are enforced in either mode.
+		const wasIsolating = this.isolating;
+		this.isolating = isolatedIds.size > 0;
+		if (this.isolating === wasIsolating) return;
+		for (const model of this.models) this.applyModelPresentation(model);
 	}
 
 	/**
@@ -650,15 +886,30 @@ export class ViewerApp {
 	 */
 	setTool(tool: ViewerTool): void {
 		if (tool === this.tool) return;
+		const wasPlacingNote = this.isNoteTool(this.tool);
+		const placingNote = this.isNoteTool(tool);
+		if (tool === 'notePoint') this.sectionTool.pauseForNote();
+		else if (tool !== 'select' && this.sectionTool.pickingFace) this.sectionTool.close();
+		this.elementMenu.close();
 		this.tool = tool;
 		this.measure.setActive(tool === 'measure');
-		this.hover.setActive(this.isNoteTool(tool));
-		// A crosshair is the only affordance the user gets that the next click will drop a note.
-		this.els.canvas.style.cursor = this.isNoteTool(tool) ? 'crosshair' : '';
+		this.hover.setActive(placingNote);
+		this.els.canvas.toggleAttribute('data-note-placement', placingNote);
+		if (wasPlacingNote !== placingNote) {
+			for (const model of this.models) {
+				if (model.hostModelId) this.applyModelPresentation(model);
+			}
+		}
 	}
 
 	private isNoteTool(tool: ViewerTool): boolean {
 		return tool === 'noteElement' || tool === 'notePoint';
+	}
+
+	private cancelNotePlacement(): void {
+		if (!this.isNoteTool(this.tool)) return;
+		this.setTool('select');
+		this.cb.onNotePlacementCancelled();
 	}
 
 	/** Set the unit the model's coordinates are authored in (drives real measured lengths). */
@@ -666,13 +917,32 @@ export class ViewerApp {
 		this.measure.setModelUnit(unit);
 	}
 
+	setAppearance(appearance: ViewerAppearance): void {
+		if (
+			typeof appearance?.showGroundGrid !== 'boolean' ||
+			typeof appearance.backgroundColor !== 'string' ||
+			!/^#[0-9a-f]{6}$/i.test(appearance.backgroundColor)
+		) {
+			return;
+		}
+		this.appearance = appearance;
+		// The WebGL canvas is transparent. Color the scene backdrop without changing the viewer chrome.
+		this.els.canvas.style.backgroundColor = appearance.backgroundColor;
+		this.refreshGroundGrid();
+	}
+
+	private refreshGroundGrid(): void {
+		if (!this.appearance.showGroundGrid || !this.models.some((model) => model._visible !== false)) {
+			this.groundGrid.hide();
+			return;
+		}
+		this.groundGrid.show(this.frameAabb(), isLightBackground(this.appearance.backgroundColor));
+	}
+
 	showAll(): void {
 		for (const model of this.models) {
 			if (model._visible === false) continue;
-			for (const entity of model.entities) {
-				const object = this.viewer.scene.objects[entity._sceneId];
-				if (object) object.visible = true;
-			}
+			this.applyModelPresentation(model);
 		}
 	}
 
@@ -700,6 +970,8 @@ export class ViewerApp {
 	 */
 	setViewMode(mode: ViewMode): void {
 		if (mode === this.mode) return;
+		// The picked frame is in the old scene's world coordinates.
+		this.sectionTool.close();
 		const reorients = this.zUp !== isZUpMode(mode);
 		this.applyMode(mode);
 		if (reorients) {
@@ -710,6 +982,7 @@ export class ViewerApp {
 		}
 		// Re-frame for the new mode. The host re-sends comment markers, whose anchors move with the model.
 		this.reframe();
+		this.sectionTool.setAvailable(this.canCutScene());
 	}
 
 	/**
@@ -732,6 +1005,7 @@ export class ViewerApp {
 	private applyUpAxis(): void {
 		const matrix = this.zUp ? ZMAT : YMAT;
 		for (const m of this.models) m.sm.matrix = matrix;
+		this.supplementalModels.setMatrix(matrix);
 	}
 
 	/**
@@ -750,6 +1024,7 @@ export class ViewerApp {
 		if (!this.models.some((model) => model._visible !== false)) return;
 		this.fitReady = false;
 		this.flyToFit(this.frameAabb(), animate);
+		this.refreshGroundGrid();
 	}
 
 	/**
@@ -874,7 +1149,7 @@ export class ViewerApp {
 					leftDown = true;
 					return;
 				}
-				if (!this.viewLocked || e.button !== 2) return;
+				if (!this.viewLocked || e.button !== SECONDARY_MOUSE_BUTTON) return;
 				e.stopPropagation();
 				panning = true;
 				lastX = e.clientX;
@@ -917,7 +1192,7 @@ export class ViewerApp {
 
 		// Right-drag would otherwise raise the browser menu when the button comes up.
 		canvas.addEventListener('contextmenu', (e: MouseEvent) => {
-			if (this.viewLocked) e.preventDefault();
+			if (this.viewLocked || this.sceneElementActionsEnabled) e.preventDefault();
 		});
 	}
 
@@ -1058,7 +1333,7 @@ export class ViewerApp {
 			entities: built.entities,
 			triCount: built.triCount,
 			color,
-			_opacity: 1,
+			transparencyPercent: 0,
 			_srcKind: 'json'
 		});
 	}
@@ -1066,18 +1341,21 @@ export class ViewerApp {
 	private async loadXkt(
 		bytes: ArrayBuffer,
 		name: string,
-		options?: {
+		options: {
 			hostModelId?: string;
 			globalizeObjectIds?: boolean;
 			propertyIdentifierField?: string;
+			initiallyHidden?: boolean;
+			signal: AbortSignal;
 		}
-	): Promise<void> {
+	): Promise<ModelRecord | null> {
 		const uid = ++this.seq;
 		const color = this.nextColor();
 		// Federation ids also prefix the model's object ids (`modelId#objectId`).
-		const modelId = options?.hostModelId ?? 'm' + uid;
-		const identifierField = options?.propertyIdentifierField;
+		const modelId = options.hostModelId ?? 'm' + uid;
+		const identifierField = options.propertyIdentifierField;
 		const xktViewKind = await readXktViewKind(bytes);
+		options.signal.throwIfAborted();
 		let identifiersBySet: ReturnType<typeof readXktPropertyIdentifiers> | undefined;
 		const captureIdentifiers = identifierField
 			? (metadata: unknown): unknown => {
@@ -1089,12 +1367,21 @@ export class ViewerApp {
 			id: modelId,
 			xkt: bytes,
 			edges: false,
-			globalizeObjectIds: options?.globalizeObjectIds === true,
+			globalizeObjectIds: options.globalizeObjectIds === true,
+			...(options.initiallyHidden ? { visible: false } : {}),
 			...(xktViewKind === '2d' ? { dtxEnabled: false, saoEnabled: false } : {}),
 			...(captureIdentifiers ? { loadIntoMetaScene: captureIdentifiers } : {})
 		};
 
-		const sm = await this.loadXktSceneModel(params);
+		const sm = await this.loadXktSceneModel(
+			params,
+			options.signal,
+			options.initiallyHidden === true
+		);
+		if (options.signal.aborted) {
+			sm.destroy();
+			return null;
+		}
 		const entities = buildXktEntityList(
 			this.viewer.metaScene,
 			this.viewer.scene,
@@ -1103,28 +1390,143 @@ export class ViewerApp {
 			name,
 			identifiersBySet
 		);
-		this.models.push({
+		const model: ModelRecord = {
 			uid,
-			hostModelId: options?.hostModelId,
+			hostModelId: options.hostModelId,
 			source: name,
 			sm,
 			xktViewKind,
 			entities,
 			triCount: sm.numTriangles || 0,
 			color,
-			_opacity: 1,
+			transparencyPercent: 0,
+			_visible: options.initiallyHidden ? false : undefined,
 			_srcKind: 'xkt'
-		});
+		};
+		this.models.push(model);
+		if (xktViewKind !== '2d') this.xktByModel.set(sm, bytes);
+		return model;
 	}
 
-	private loadXktSceneModel(params: Parameters<XKTLoaderPlugin['load']>[0]): Promise<SceneModel> {
+	private async getHorizontalBoundary(
+		sceneId: string,
+		face: SectionFace,
+		signal: AbortSignal
+	): Promise<SectionFace['boundary']> {
+		const source = this.index.get(sceneId)?.m.sm;
+		const object = source?.objects[sceneId];
+		if (!source || !object) return undefined;
+		const bounds = Array.from(object.aabb);
+		const direct = findHorizontalFaceBoundary(
+			object.getGeometryData(),
+			face.position,
+			face.normal,
+			bounds
+		);
+		if (direct) return direct;
+
+		// The DTX renderer cannot read its triangle positions through getGeometryData. Decode just
+		// the selected object using temporary vertex buffers, without switching the scene's renderer
+		// or keeping an uncompressed geometry copy for every loaded model.
+		const bytes = this.xktByModel.get(source);
+		if (!bytes) return undefined;
+		const tempId = `section-face:${++this.seq}`;
+		const originalId = object.originalSystemId;
+		const tempObjectId = `${tempId}#${originalId}`;
+		const params = {
+			id: tempId,
+			xkt: bytes,
+			visible: false,
+			pickable: false,
+			collidable: false,
+			edges: false,
+			dtxEnabled: false,
+			globalizeObjectIds: true,
+			includeIds: [originalId, tempObjectId],
+			excludeUnclassifiedObjects: true,
+			matrix: Array.from(source.matrix),
+			loadIntoMetaScene: () => ({ metaObjects: [{ id: originalId, type: 'DEFAULT' }] })
+		};
+		const temporary = await this.loadXktSceneModel(params, signal, true);
+		try {
+			signal.throwIfAborted();
+			const mesh = temporary.objects[tempObjectId];
+			if (!mesh || this.index.get(sceneId)?.m.sm !== source || !object.visible) return undefined;
+			return findHorizontalFaceBoundary(mesh.getGeometryData(), face.position, face.normal, bounds);
+		} finally {
+			temporary.destroy();
+		}
+	}
+
+	private async loadHiddenSupplementalXkt(
+		bytes: ArrayBuffer,
+		signal: AbortSignal
+	): Promise<SceneModel> {
+		if (bytes.byteLength < 2 * Uint32Array.BYTES_PER_ELEMENT) {
+			throw new Error('Invalid supplemental XKT header.');
+		}
+		const viewKind = await readXktViewKind(bytes);
+		signal.throwIfAborted();
+		if (viewKind === '2d') throw new Error(SUPPLEMENTAL_3D_REQUIRED);
+		// Configure the flags before parsing starts: picks and scene framing never see partial geometry.
+		const params = {
+			id: `supplemental:${++this.seq}`,
+			xkt: bytes,
+			edges: false,
+			globalizeObjectIds: true,
+			loadIntoMetaScene: false,
+			visible: false,
+			pickable: false,
+			collidable: false
+		};
+		const model = await this.loadXktSceneModel(params, signal);
+		if (!signal.aborted) {
+			// The SDK keeps the embedded metadata on a model even when MetaScene registration is off.
+			const embedded: SceneModel & { metadata?: unknown } = model;
+			const kind: XktViewKind | undefined = viewKind ?? readEmbeddedXktViewKind(embedded.metadata);
+			// Classify unmarked geometry the same way as the opened model.
+			if (kind === '2d' || (kind === undefined && detectFlatAxis(model.aabb) >= 0)) {
+				model.destroy();
+				throw new Error(SUPPLEMENTAL_3D_REQUIRED);
+			}
+			delete embedded.metadata;
+			model.matrix = this.zUp ? ZMAT : YMAT;
+		}
+		return model;
+	}
+
+	private loadXktSceneModel(
+		params: Parameters<XKTLoaderPlugin['load']>[0],
+		signal?: AbortSignal,
+		indexed: boolean = false
+	): Promise<SceneModel> {
 		return new Promise((resolve, reject) => {
-			const sm = this.xktLoader.load(params);
-			sm.once('loaded', () => resolve(sm));
-			sm.once('error', (msg: string) => {
+			signal?.throwIfAborted();
+			const { model: sm, decoded } = indexed
+				? loadIndexedXkt(this.xktLoader, params)
+				: { model: this.xktLoader.load(params), decoded: undefined };
+			let settled: boolean = false;
+			const fail = (error: unknown): void => {
+				if (settled) return;
+				settled = true;
+				signal?.removeEventListener('abort', onAbort);
 				sm.destroy();
-				reject(new Error(msg));
+				reject(error);
+			};
+			const onAbort = (): void => fail(signal?.reason);
+			const finish = (): void => {
+				if (settled) return;
+				settled = true;
+				signal?.removeEventListener('abort', onAbort);
+				resolve(sm);
+			};
+			signal?.addEventListener('abort', onAbort, { once: true });
+			sm.once('loaded', () => {
+				if (decoded) void decoded.then(finish, fail);
+				else finish();
 			});
+			sm.once('error', (msg: string) => fail(new Error(msg)));
+			void decoded?.catch(fail);
 		});
 	}
 
@@ -1145,9 +1547,12 @@ export class ViewerApp {
 		}
 	}
 
-	private elementDescriptors(includeElementProperties: boolean): ElementDescriptor[] {
+	private elementDescriptors(
+		includeElementProperties: boolean,
+		models: readonly ModelRecord[] = this.models
+	): ElementDescriptor[] {
 		const out: ElementDescriptor[] = [];
-		for (const m of this.models)
+		for (const m of models)
 			for (const e of m.entities)
 				out.push({
 					id: e.id,
@@ -1170,6 +1575,7 @@ export class ViewerApp {
 		this.models.splice(i, 1);
 		this.updateSceneSao();
 		this.reindex();
+		this.refreshGroundGrid();
 	}
 
 	/**
@@ -1177,10 +1583,12 @@ export class ViewerApp {
 	 * that lived in a model just hidden is dropped — it would otherwise point at invisible geometry.
 	 */
 	setModelVisibility(modelIds: string[], visible: boolean): void {
+		for (const id of modelIds) this.supplementalModels.setVisible(id, visible);
 		const targets = new Set(modelIds);
 		for (const model of this.models) {
 			if (!model.hostModelId || !targets.has(model.hostModelId)) continue;
-			this.setModelVisible(model.uid, visible);
+			model._visible = visible;
+			this.applyModelPresentation(model);
 		}
 		if (!visible && this.selectedId) {
 			const hit = this.index.get(this.selectedId);
@@ -1189,36 +1597,226 @@ export class ViewerApp {
 				this.measure.clear();
 			}
 		}
+		this.sectionTool.presentationChanged();
+		this.refreshGroundGrid();
 	}
 
-	private setModelVisible(uid: number, vis: boolean): void {
-		const m = this.models.find((x) => x.uid === uid);
-		if (!m) return;
-		m._visible = vis;
-		for (const e of m.entities) {
-			const o = this.viewer.scene.objects[e._sceneId];
-			if (o) o.visible = vis;
+	/** Update the stored slider value for one federation model without changing its toggle. */
+	setModelTransparency(modelId: string, transparencyPercent: number): void {
+		const next = normalizeTransparency(transparencyPercent);
+		const supplementalVisibilityChanged = this.supplementalModels.setOpacity(
+			modelId,
+			1 - next / MAX_TRANSPARENCY_PERCENT
+		);
+		const primaryVisibilityChanged = this.setPrimaryModelTransparency(modelId, next);
+		if (primaryVisibilityChanged || supplementalVisibilityChanged)
+			this.sectionTool.presentationChanged();
+	}
+
+	/** Apply a base model's slider to its indexed objects and report a change at the hidden endpoint. */
+	private setPrimaryModelTransparency(modelId: string, transparencyPercent: number): boolean {
+		const model = this.models.find((entry) => entry.hostModelId === modelId);
+		if (!model || model.transparencyPercent === transparencyPercent) return false;
+
+		const wasFullyTransparent = model.transparencyPercent === MAX_TRANSPARENCY_PERCENT;
+		const isFullyTransparent = transparencyPercent === MAX_TRANSPARENCY_PERCENT;
+		model.transparencyPercent = transparencyPercent;
+		this.applyModelPresentation(model);
+		if (isFullyTransparent && this.selectedId && this.index.get(this.selectedId)?.m === model) {
+			this.select(null);
+			this.measure.clear();
+		}
+		return wasFullyTransparent !== isFullyTransparent;
+	}
+
+	/** Replace the category snapshot, updating just the objects whose category state changed. */
+	setCategoryPresentation(categories: readonly ViewerCategoryPresentation[]): void {
+		const previous = this.categoryPresentation;
+		const next = new Map<string, CategoryPresentation>();
+		for (const category of categories) {
+			const transparencyPercent = normalizeTransparency(category.transparencyPercent);
+			if (category.enabled && transparencyPercent === 0) continue;
+			for (const sceneId of this.resolveSceneObjects(category.elementIds)) {
+				const existing = next.get(sceneId);
+				next.set(sceneId, {
+					enabled: category.enabled && (existing?.enabled ?? true),
+					transparencyPercent: Math.max(transparencyPercent, existing?.transparencyPercent ?? 0)
+				});
+			}
+		}
+		this.categoryPresentation = next;
+		let boundsChanged = false;
+		for (const sceneId of new Set([...previous.keys(), ...next.keys()])) {
+			const before = previous.get(sceneId);
+			const after = next.get(sceneId);
+			if (
+				before?.enabled === after?.enabled &&
+				before?.transparencyPercent === after?.transparencyPercent
+			) {
+				continue;
+			}
+			if (this.refreshObjectPresentation(sceneId)) boundsChanged = true;
+		}
+		if (boundsChanged) this.sectionTool.presentationChanged();
+	}
+
+	/** Apply a fresh snapshot of individual hides without changing selection, camera, or notes. */
+	setHiddenElements(elementIds: string[]): void {
+		this.elementMenu.setHasHiddenElements(elementIds.length > 0);
+		const previous = this.hiddenSceneIds;
+		this.hiddenSceneIds = new Set(this.resolveSceneObjects(elementIds));
+		for (const sceneId of new Set([...previous, ...this.hiddenSceneIds])) {
+			if (previous.has(sceneId) === this.hiddenSceneIds.has(sceneId)) continue;
+			this.refreshObjectPresentation(sceneId);
+		}
+		this.sectionTool.presentationChanged();
+	}
+
+	private refreshObjectPresentation(sceneId: string): boolean {
+		const model =
+			this.index.get(sceneId)?.m ?? this.models.find((entry) => entry.sm.objects[sceneId]);
+		const object = model?.sm.objects[sceneId];
+		if (!model || !object) return false;
+		const wasVisible = object.visible;
+		this.applyObjectPresentation(model, object);
+		return object.clippable && wasVisible !== object.visible;
+	}
+
+	private applyModelPresentation(model: ModelRecord): void {
+		for (const object of Object.values(model.sm.objects)) {
+			this.applyObjectPresentation(model, object);
 		}
 	}
 
-	private setModelOpacity(uid: number, val: number): void {
-		const m = this.models.find((x) => x.uid === uid);
-		if (!m) return;
-		m._opacity = val;
-		for (const e of m.entities) {
-			const o = this.viewer.scene.objects[e._sceneId];
-			if (o) o.opacity = val;
-		}
+	private applyObjectPresentation(model: ModelRecord, object: SceneModelEntity): void {
+		const sceneId = object.id;
+		const category = this.categoryPresentation.get(sceneId);
+		const transparencyPercent = Math.max(
+			model.transparencyPercent,
+			category?.transparencyPercent ?? 0
+		);
+		// Both xeokit's render and pick passes honor visible. The 2D fallback checks it too.
+		object.visible =
+			model._visible !== false &&
+			category?.enabled !== false &&
+			!this.hiddenSceneIds.has(sceneId) &&
+			transparencyPercent < MAX_TRANSPARENCY_PERCENT;
+		// Visibility handles the 100% endpoint without a simultaneous zero-alpha write to xeokit.
+		if (transparencyPercent === MAX_TRANSPARENCY_PERCENT) return;
+
+		const opacity = this.isolating
+			? 1
+			: (MAX_TRANSPARENCY_PERCENT - transparencyPercent) / MAX_TRANSPARENCY_PERCENT;
+		const noteOpacity =
+			model.hostModelId && this.isNoteTool(this.tool)
+				? Math.min(opacity, NOTE_CONTEXT_OPACITY)
+				: opacity;
+		if (applyNativeOpacityFactor(object, noteOpacity)) this.viewer.scene.glRedraw();
 	}
 
 	// ── Selection & picking ──────────────────────────────────────────────────────
 
+	/** Track secondary-button movement without consuming the events the camera uses for panning. */
+	private initSceneElementMenu(): void {
+		const canvas: HTMLCanvasElement = this.els.canvas;
+		let press: { x: number; y: number } | null = null;
+		let primaryCanvasPress: boolean = false;
+		const cancel = (): void => {
+			press = null;
+			primaryCanvasPress = false;
+		};
+		const stayedWithinClickTolerance = (
+			event: MouseEvent,
+			start: { x: number; y: number }
+		): boolean =>
+			Math.abs(event.clientX - start.x) + Math.abs(event.clientY - start.y) <=
+			RIGHT_CLICK_TOLERANCE_PX;
+
+		window.addEventListener(
+			'mousedown',
+			(event: MouseEvent) => {
+				cancel();
+				primaryCanvasPress = event.target === canvas && event.button === PRIMARY_MOUSE_BUTTON;
+				if (event.target !== canvas) return;
+				this.elementMenu.close();
+				if (
+					!this.isNoteTool(this.tool) &&
+					(!this.sceneElementActionsEnabled || this.tool !== 'select')
+				)
+					return;
+				if (event.buttons !== MOUSE_RIGHT) return;
+				press = { x: event.clientX, y: event.clientY };
+			},
+			true
+		);
+		window.addEventListener(
+			'mousemove',
+			(event: MouseEvent) => {
+				if (press && (event.buttons !== MOUSE_RIGHT || !stayedWithinClickTolerance(event, press))) {
+					cancel();
+				}
+			},
+			true
+		);
+		// Window capture runs before xeokit's document capture, which emits mouseclicked without
+		// specifying the button. Right release must not select an object or place a note as well.
+		window.addEventListener(
+			'mouseup',
+			(event: MouseEvent) => {
+				this.mouseUpButton = event.button;
+				// The SDK's document mouseup can use a prior canvas press. A face pick needs both
+				// ends of the current primary gesture on this canvas.
+				this.primaryCanvasRelease =
+					primaryCanvasPress && event.target === canvas && event.button === PRIMARY_MOUSE_BUTTON;
+				const start = press;
+				cancel();
+				if (!start || event.button !== SECONDARY_MOUSE_BUTTON || event.target !== canvas) return;
+				if (!stayedWithinClickTolerance(event, start)) return;
+				if (this.isNoteTool(this.tool)) this.cancelNotePlacement();
+				else if (this.sceneElementActionsEnabled && this.tool === 'select') {
+					this.openSceneElementMenu(event);
+				}
+			},
+			true
+		);
+		window.addEventListener('blur', cancel);
+		document.documentElement.addEventListener('mouseleave', cancel);
+	}
+
+	/** Look up the hit for element actions. Scene-wide actions are also available on a miss. */
+	private openSceneElementMenu(event: MouseEvent): void {
+		const rect: DOMRect = this.els.canvas.getBoundingClientRect();
+		const coords: number[] = [event.clientX - rect.left, event.clientY - rect.top];
+		const hit = this.viewer.scene.pick({ canvasPos: coords });
+		const sceneId: string | null = hit?.entity
+			? String(hit.entity.id)
+			: this.viewLocked
+				? this.pick2D(coords).sceneId
+				: null;
+		const entry = sceneId === null ? undefined : this.index.get(sceneId);
+		const element: EntityRecord | null =
+			entry?.m._srcKind === 'xkt' && entry.e.hasGeometry ? entry.e : null;
+		this.elementMenu.open(
+			element,
+			event.clientX,
+			event.clientY,
+			sceneId !== null && this.canAnchorNote(sceneId)
+		);
+		if (this.els.elementMenu.matches(':popover-open'))
+			this.hover.setMenuPreview(element?._sceneId ?? null);
+	}
+
 	private initPicking(): void {
 		this.viewer.scene.input.on('mouseclicked', (coords: number[]) => {
+			if (this.mouseUpButton === SECONDARY_MOUSE_BUTTON) return;
+			if (this.sectionTool.pickingFace) {
+				if (this.primaryCanvasRelease) this.sectionTool.pickFace(coords);
+				return;
+			}
 			// An armed note tool takes the click outright: it anchors a note rather than changing the
 			// selection, so the host's create dialog opens against exactly what the user aimed at.
 			if (this.isNoteTool(this.tool)) {
-				this.placeNote(coords, this.tool === 'notePoint');
+				if (this.primaryCanvasRelease) this.placeNote(coords, this.tool === 'notePoint');
 				return;
 			}
 			// While measuring, a click places a measurement point — it must not also select whatever is
@@ -1241,6 +1839,7 @@ export class ViewerApp {
 	 * again rather than having the mode silently fall away under them.
 	 */
 	private placeNote(coords: number[], wantPoint: boolean): void {
+		if (wantPoint) this.sectionTool.pauseForNote();
 		// `pickSurface` is what makes xeokit compute the ray/triangle intersection; without it the pick
 		// result carries no worldPos at all and the anchor would silently collapse to the AABB centre.
 		const hit = this.viewer.scene.pick({ canvasPos: coords, pickSurface: wantPoint });
@@ -1255,6 +1854,7 @@ export class ViewerApp {
 		// A point anchor needs only the point, and renders as a bare spatial marker when the click
 		// landed on nothing in particular. An element anchor has nothing to attach to without one.
 		if (wantPoint ? !worldPos : !sceneId) return;
+		if (sceneId && !this.canAnchorNote(sceneId)) return;
 		const e = sceneId ? this.index.get(sceneId)?.e : undefined;
 		this.cb.onNotePlaced(
 			wantPoint ? 'point' : 'element',
@@ -1264,6 +1864,7 @@ export class ViewerApp {
 			worldPos ? toCanonicalVec(worldPos, this.zUp) : undefined,
 			this.cameraState()
 		);
+		this.setTool('select');
 		// Which element a clicked surface belongs to is not obvious — a wall, its cladding and the
 		// room all sit under the same pixel — so highlight what we understood before the host opens
 		// its create dialog. A point anchor is exactly where the user clicked and needs no such
@@ -1276,7 +1877,13 @@ export class ViewerApp {
 		}
 	}
 
+	/** A document thread can only persist an anchor from the opened file. */
+	private canAnchorNote(sceneId: string): boolean {
+		return !this.documentFederationReady || this.index.get(sceneId)?.m.hostModelId === undefined;
+	}
+
 	private select(sceneId: string | null, worldPos?: number[], memberSceneIds?: string[]): void {
+		if (sceneId && this.supplementalModels.hasObject(this.viewer.scene.objects[sceneId])) return;
 		// Clear the previous highlight set (a single object, or a whole subtree for a group).
 		for (const id of this.highlightedSceneIds) {
 			const prev = this.viewer.scene.objects[id];
@@ -1378,6 +1985,7 @@ export class ViewerApp {
 				// Also swallows the browser's own Ctrl+wheel page zoom, which would otherwise fight the
 				// fine-zoom gesture below.
 				e.preventDefault();
+				if (e.deltaY === 0) return;
 				// One step per notch, matching the toolbar buttons (scroll up = zoom in); Ctrl = fine step.
 				// Anchored under the pointer, so magnifying moves towards what is being pointed at.
 				const rect = canvas.getBoundingClientRect();
@@ -1425,7 +2033,7 @@ export class ViewerApp {
 				if (!e.hasGeometry) continue;
 				const o = this.viewer.scene.objects[e._sceneId];
 				const a = o?.aabb;
-				if (!o?.visible || !a) continue;
+				if (!o?.visible || !o.pickable || !a) continue;
 				let inside = true;
 				for (let axis = 0; axis < 3; axis++) {
 					if (worldPos[axis] < a[axis] - pad || worldPos[axis] > a[axis + 3] + pad) {
@@ -1457,6 +2065,8 @@ export class ViewerApp {
 		for (const m of this.models) {
 			if (m._visible === false || !m.pickLines) continue;
 			for (const pl of m.pickLines) {
+				const object = this.viewer.scene.objects[pl.sceneId];
+				if (!object?.visible || !object.pickable) continue;
 				const { wp, idx } = pl;
 				for (let k = 0; k + 1 < idx.length; k += 2) {
 					const a = idx[k] * 3,
@@ -1484,6 +2094,10 @@ export class ViewerApp {
  */
 function isZUpMode(mode: ViewMode): boolean {
 	return mode === '3d-z-up';
+}
+
+function normalizeTransparency(percent: number): number {
+	return Number.isFinite(percent) ? Math.min(MAX_TRANSPARENCY_PERCENT, Math.max(0, percent)) : 0;
 }
 
 /**

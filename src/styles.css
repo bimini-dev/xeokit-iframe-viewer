@@ -38,6 +38,102 @@ body {
 	width: 100vw;
 	height: 100vh;
 	display: block;
+	/* The canvas can receive restored focus after the menu closes. */
+	outline: none;
+}
+
+/* CameraControl can clear the inline cursor after a mouse gesture. */
+#xeoCanvas[data-note-placement] {
+	cursor: crosshair;
+}
+
+.section-cut-outline {
+	fill: none;
+	fill-opacity: 0.06;
+	stroke: var(--primary);
+	stroke-opacity: 0.45;
+	stroke-dasharray: 6 4;
+	stroke-width: 1.5;
+}
+
+.section-cut-outline[data-highlighted] {
+	fill: var(--primary);
+	stroke-opacity: 0.85;
+}
+
+.section-cut-outline[data-highlighted]:not([data-preview]) {
+	stroke-dasharray: none;
+}
+
+.scene-element-menu {
+	position: fixed;
+	inset: auto;
+	width: max-content;
+	min-width: min(12rem, 100vw);
+	max-width: min(22rem, 100vw);
+	padding: 0.25rem;
+	border: 1px solid var(--border);
+	border-radius: 0.5rem;
+	background: var(--bg);
+	color: var(--text);
+	box-shadow: 0 4px 12px color-mix(in srgb, var(--text) 16%, transparent);
+}
+
+.scene-element-menu-heading {
+	margin-bottom: 0.25rem;
+	padding: 0.375rem 0.5rem 0.5rem;
+	border-bottom: 1px solid var(--border);
+	font:
+		0.875rem system-ui,
+		sans-serif;
+	overflow-wrap: anywhere;
+}
+
+.scene-element-menu-title {
+	font-weight: 600;
+}
+
+.scene-element-menu-type {
+	margin-top: 0.125rem;
+	color: var(--muted);
+	font-size: 0.75rem;
+}
+
+.scene-element-menu-separator {
+	margin: 0.25rem 0;
+	border-top: 1px solid var(--border);
+}
+
+.scene-element-menu button:not([hidden]) {
+	display: flex;
+	align-items: center;
+	gap: 0.5rem;
+	width: 100%;
+	padding: 0.5rem;
+	border: 0;
+	border-radius: 0.25rem;
+	background: transparent;
+	color: inherit;
+	font:
+		0.875rem system-ui,
+		sans-serif;
+	text-align: left;
+	cursor: pointer;
+}
+
+.scene-element-menu button:hover,
+.scene-element-menu button:focus-visible {
+	background: var(--surface2);
+}
+
+.scene-element-menu svg {
+	width: 1rem;
+	height: 1rem;
+	fill: none;
+	stroke: currentColor;
+	stroke-width: 2;
+	stroke-linecap: round;
+	stroke-linejoin: round;
 }
 
 .hint {

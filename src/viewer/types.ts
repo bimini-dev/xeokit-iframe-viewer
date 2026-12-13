@@ -43,7 +43,7 @@ export interface ModelRecord {
 	color: number[];
 	pickLines?: PickLine[];
 	_visible?: boolean;
-	_opacity?: number;
+	transparencyPercent: number;
 	_srcKind: SrcKind;
 }
 

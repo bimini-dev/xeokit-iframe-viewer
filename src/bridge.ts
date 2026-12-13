@@ -6,6 +6,8 @@ import {
 	wrap,
 	PROTOCOL_VERSION,
 	type HostToViewerMessage,
+	type LoadIndexedModelMessage,
+	type LoadSupplementalModelMessage,
 	type ViewerToHostMessage
 } from './protocol';
 import type { ViewerApp } from './viewer/viewer-app';
@@ -49,7 +51,14 @@ export class ViewerBridge {
 
 	/** Announce readiness; the host waits for this before sending loadModel. */
 	start(): void {
-		this.emit({ type: 'ready', protocolVersion: PROTOCOL_VERSION });
+		this.emit({
+			type: 'ready',
+			protocolVersion: PROTOCOL_VERSION,
+			elementVisibilitySupported: true,
+			supplementalModelsSupported: true,
+			indexedModelsSupported: true,
+			sectionCutsSupported: true
+		});
 	}
 
 	emit(payload: ViewerToHostMessage): void {
@@ -70,9 +79,13 @@ export class ViewerBridge {
 	private dispatch(msg: HostToViewerMessage): void {
 		switch (msg.type) {
 			case 'init':
+				this.app.setSceneMenuEnabled(
+					msg.sceneElementActions === true,
+					msg.sceneResetActions === true
+				);
 				// The host sends this on iframe load. Re-announce readiness so a 'ready' that raced ahead
 				// of the host attaching its listener is not lost.
-				this.emit({ type: 'ready', protocolVersion: PROTOCOL_VERSION });
+				this.start();
 				break;
 			case 'loadModel':
 				void this.app.loadModel(msg.bytes, msg.format, msg.name, {
@@ -86,8 +99,32 @@ export class ViewerBridge {
 					propertyIdentifierField: msg.propertyIdentifierField
 				});
 				break;
+			case 'loadSupplementalModel':
+				void this.loadSupplementalModel(msg);
+				break;
+			case 'removeSupplementalModel':
+				this.app.removeSupplementalModel(msg.modelId);
+				break;
+			case 'loadIndexedModel':
+				void this.loadIndexedModel(msg);
+				break;
+			case 'removeIndexedModel':
+				this.app.removeIndexedModel(msg.attemptId);
+				break;
+			case 'fitIndexedModels':
+				this.emit({ type: 'indexedModelsFramed', viewMode: this.app.fitIndexedModels() });
+				break;
 			case 'setModelVisibility':
 				this.app.setModelVisibility(msg.modelIds, msg.visible);
+				break;
+			case 'setModelTransparency':
+				this.app.setModelTransparency(msg.modelId, msg.transparencyPercent);
+				break;
+			case 'setCategoryPresentation':
+				this.app.setCategoryPresentation(msg.categories);
+				break;
+			case 'setHiddenElements':
+				this.app.setHiddenElements(msg.elementIds);
 				break;
 			case 'setSelectedMarker':
 				this.app.setSelectedMarker(msg.id);
@@ -123,18 +160,74 @@ export class ViewerBridge {
 				this.app.rotateView();
 				break;
 			case 'isolateElement':
-				this.app.isolateElements(msg.elementIds);
+				this.app.isolateElements(msg.elementIds, msg.activeTargetIds);
 				break;
 			case 'setTool':
 				this.app.setTool(msg.tool);
 				break;
+			case 'setSceneNoteActions':
+				this.app.setSceneNoteActionsEnabled(msg.enabled === true);
+				break;
+			case 'sectionCutCommand':
+				this.app.applySectionCutCommand(msg.command);
+				break;
 			case 'setModelUnit':
 				this.app.setModelUnit(msg.unit);
+				break;
+			case 'setViewerAppearance':
+				this.app.setAppearance(msg.appearance);
 				break;
 			default: {
 				const _exhaustive: never = msg;
 				void _exhaustive;
 			}
+		}
+	}
+
+	private async loadSupplementalModel({
+		modelId,
+		bytes
+	}: LoadSupplementalModelMessage): Promise<void> {
+		try {
+			const status = await this.app.loadSupplementalModel(modelId, bytes);
+			this.emit({ type: 'supplementalModelLoadResult', modelId, status });
+		} catch (error: unknown) {
+			this.emit({
+				type: 'supplementalModelLoadResult',
+				modelId,
+				status: 'failed',
+				message: error instanceof Error ? error.message : String(error)
+			});
+		}
+	}
+
+	private async loadIndexedModel({
+		attemptId,
+		modelId,
+		name,
+		bytes,
+		propertyIdentifierField
+	}: LoadIndexedModelMessage): Promise<void> {
+		try {
+			const elements = await this.app.loadIndexedModel(
+				attemptId,
+				modelId,
+				name,
+				bytes,
+				propertyIdentifierField
+			);
+			this.emit(
+				elements
+					? { type: 'indexedModelLoadResult', attemptId, status: 'loaded', elements }
+					: { type: 'indexedModelLoadResult', attemptId, status: 'canceled' }
+			);
+		} catch (error: unknown) {
+			this.emit({
+				type: 'indexedModelLoadResult',
+				attemptId,
+				status: 'failed',
+				message: error instanceof Error ? error.message : String(error)
+			});
 		}
 	}
 }

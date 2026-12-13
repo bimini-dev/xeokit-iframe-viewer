@@ -29,6 +29,21 @@ warning. Anti-clickjacking is enforced via a `frame-ancestors` CSP **response he
 dev server in `vite.config.ts` and by nginx in production) — not a `<meta>` tag, which browsers ignore
 for that directive.
 
+### Federation and document ownership
+
+The host owns discovery, access checks, and downloads. Project document and approval previews can
+add geometry from readable documents in the same Project and its PCCs, using the Viewer XKT on each
+candidate's latest published version. Added models share the scene's element tools and retain their
+own element identities. Document metadata, versions, and thread anchors belong to the opened Project
+revision.
+
+IMS construction and SO/PS dashboards start with an empty scene and preselect all models in their
+scope. An IMS document preview opens one file and can add other IMS model copies from the same
+construction on demand. A failed or canceled model leaves the other models available. The
+pre-takeover preview in the IMS acceptance grid reads the original Project revision and offers no
+federation. The iframe receives bytes through the protocol and has no access to either module's
+API or storage.
+
 ## Development
 
 ```bash

@@ -22,8 +22,8 @@ export const PROTOCOL_CHANNEL = 'xeokit-viewer' as const;
 /**
  * Incremented only when a change below breaks compatibility between host and viewer — `isEnvelope`
  * rejects a mismatched version outright, so a bump means both sides must ship together. Additive
- * messages and optional fields do not qualify, and note that this number is the only capability
- * signal a host ever receives: the package version never crosses the boundary.
+ * messages and optional fields do not qualify. The viewer can advertise optional capabilities in
+ * its ready message; the package version never crosses the boundary.
  *
  * The package version is independent, and follows ordinary semver over user-visible change. The two
  * answer different questions — whether these two can talk, versus what is in this build. Neither
@@ -89,6 +89,10 @@ export interface InitMessage {
 	type: 'init';
 	/** Feature flags reserved for future use. */
 	readonly?: boolean;
+	/** The host handles hide and isolate actions from the XKT scene menu. */
+	sceneElementActions?: boolean;
+	/** With sceneElementActions enabled, the host also handles scene-wide reset actions. */
+	sceneResetActions?: boolean;
 }
 
 export interface LoadModelMessage {
@@ -133,11 +137,72 @@ export interface LoadFederationMessage {
 	propertyIdentifierField?: string;
 }
 
-/** Show or hide whole models previously loaded by `loadFederation`. */
+/** Add an initially hidden, display-only XKT model to an opened 3D document's scene. */
+export interface LoadSupplementalModelMessage {
+	type: 'loadSupplementalModel';
+	/** Unique to this load attempt. Retain the same ID when showing or hiding its loaded geometry. */
+	modelId: string;
+	bytes: ArrayBuffer;
+}
+
+/** Cancel a pending supplemental model or release its loaded geometry. */
+export interface RemoveSupplementalModelMessage {
+	type: 'removeSupplementalModel';
+	modelId: string;
+}
+
+/** Add an initially hidden XKT model with its own selectable, indexed elements. */
+export interface LoadIndexedModelMessage {
+	type: 'loadIndexedModel';
+	attemptId: string;
+	modelId: string;
+	name: string;
+	bytes: ArrayBuffer;
+	propertyIdentifierField?: string;
+}
+
+/** Cancel or remove only this attempt, even if a retry uses the same model ID. */
+export interface RemoveIndexedModelMessage {
+	type: 'removeIndexedModel';
+	attemptId: string;
+}
+
+/** Frame the visible, indexed models after the initial aggregate queue has settled. */
+export interface FitIndexedModelsMessage {
+	type: 'fitIndexedModels';
+}
+
+/** Show or hide whole models loaded in the current scene. */
 export interface SetModelVisibilityMessage {
 	type: 'setModelVisibility';
 	modelIds: string[];
 	visible: boolean;
+}
+
+/** Adjust one loaded model by its host-supplied ID. Transparency ranges from 0 to 100. */
+export interface SetModelTransparencyMessage {
+	type: 'setModelTransparency';
+	modelId: string;
+	transparencyPercent: number;
+}
+
+export interface ViewerCategoryPresentation {
+	elementIds: string[];
+	enabled: boolean;
+	/** 0 preserves native appearance. 100 hides the geometry. */
+	transparencyPercent: number;
+}
+
+/** Replace category membership and presentation for the loaded scene. */
+export interface SetCategoryPresentationMessage {
+	type: 'setCategoryPresentation';
+	categories: ViewerCategoryPresentation[];
+}
+
+/** Replace the set of individually hidden elements in the loaded scene. */
+export interface SetHiddenElementsMessage {
+	type: 'setHiddenElements';
+	elementIds: string[];
 }
 
 export interface SetCommentMarkersMessage {
@@ -240,6 +305,8 @@ export interface RotateViewMessage {
 export interface IsolateElementMessage {
 	type: 'isolateElement';
 	elementIds: string[] | null;
+	/** Explicit isolation controls that are active, before expanding their geometry. */
+	activeTargetIds?: string[];
 }
 
 /**
@@ -248,8 +315,7 @@ export interface IsolateElementMessage {
  * clicked surface point (`notePoint`). Only one is active at a time — the viewer suppresses element
  * picking and comment-marker clicks for every tool other than `select`.
  *
- * The note tools are one-shot in intent: the viewer reports `notePlaced` and stays armed, leaving
- * the host to switch back to `select` once it has consumed the anchor.
+ * The note tools stay armed until the viewer accepts an anchor or placement is cancelled.
  */
 export type ViewerTool = 'select' | 'measure' | 'noteElement' | 'notePoint';
 
@@ -257,6 +323,29 @@ export type ViewerTool = 'select' | 'measure' | 'noteElement' | 'notePoint';
 export interface SetToolMessage {
 	type: 'setTool';
 	tool: ViewerTool;
+}
+
+/** Enable the element note action only while the host permits new notes. */
+export interface SetSceneNoteActionsMessage {
+	type: 'setSceneNoteActions';
+	enabled: boolean;
+}
+
+export type SectionCutDirection = 'x' | 'y+' | 'y-' | 'z+' | 'z-';
+export type SectionCutSideDirection = Exclude<SectionCutDirection, 'x'>;
+
+/** Commands for the transient section tool. The viewer owns its face frame and world offsets. */
+export type SectionCutCommand =
+	| { action: 'open' | 'close' | 'reset' | 'pauseForNote' }
+	| { action: 'setEnabled'; enabled: boolean }
+	| { action: 'selectDirection' | 'reverse'; direction: SectionCutDirection }
+	| { action: 'move'; direction: SectionCutDirection; positionPercent: number }
+	| { action: 'add' | 'remove'; direction: SectionCutSideDirection }
+	| { action: 'preview'; direction: SectionCutSideDirection | null };
+
+export interface SectionCutCommandMessage {
+	type: 'sectionCutCommand';
+	command: SectionCutCommand;
 }
 
 /**
@@ -272,11 +361,35 @@ export interface SetModelUnitMessage {
 	unit: ModelUnit;
 }
 
+export interface ViewerAppearance {
+	showGroundGrid: boolean;
+	/** Six-digit sRGB color, including the leading #. */
+	backgroundColor: string;
+}
+
+export const DEFAULT_VIEWER_APPEARANCE: Readonly<ViewerAppearance> = {
+	showGroundGrid: false,
+	backgroundColor: '#ffffff'
+};
+
+export interface SetViewerAppearanceMessage {
+	type: 'setViewerAppearance';
+	appearance: ViewerAppearance;
+}
+
 export type HostToViewerMessage =
 	| InitMessage
 	| LoadModelMessage
 	| LoadFederationMessage
+	| LoadSupplementalModelMessage
+	| RemoveSupplementalModelMessage
+	| LoadIndexedModelMessage
+	| RemoveIndexedModelMessage
+	| FitIndexedModelsMessage
 	| SetModelVisibilityMessage
+	| SetModelTransparencyMessage
+	| SetCategoryPresentationMessage
+	| SetHiddenElementsMessage
 	| SetCommentMarkersMessage
 	| SetSelectedMarkerMessage
 	| SetHoveredMarkerMessage
@@ -290,13 +403,41 @@ export type HostToViewerMessage =
 	| RotateViewMessage
 	| IsolateElementMessage
 	| SetToolMessage
-	| SetModelUnitMessage;
+	| SetSceneNoteActionsMessage
+	| SectionCutCommandMessage
+	| SetModelUnitMessage
+	| SetViewerAppearanceMessage;
 
 // ── Viewer → Host ────────────────────────────────────────────────────────────
 
 export interface ReadyMessage {
 	type: 'ready';
 	protocolVersion: number;
+	elementVisibilitySupported?: true;
+	supplementalModelsSupported?: true;
+	indexedModelsSupported?: true;
+	sectionCutsSupported?: true;
+}
+
+/** Acknowledges one supplemental load without reporting any elements or changing primary state. */
+export type SupplementalModelLoadResultMessage = {
+	type: 'supplementalModelLoadResult';
+	modelId: string;
+} & ({ status: 'loaded' | 'canceled' } | { status: 'failed'; message: string });
+
+/** Acknowledge one indexed model and report its descriptors without replacing the scene. */
+export type IndexedModelLoadResultMessage = {
+	type: 'indexedModelLoadResult';
+	attemptId: string;
+} & (
+	| { status: 'loaded'; elements: ElementDescriptor[] }
+	| { status: 'canceled' }
+	| { status: 'failed'; message: string }
+);
+
+export interface IndexedModelsFramedMessage {
+	type: 'indexedModelsFramed';
+	viewMode: ViewMode;
 }
 
 export interface ModelLoadedMessage {
@@ -331,6 +472,21 @@ export interface ElementSelectedMessage {
 	instanceGuid?: string;
 }
 
+/** An action chosen for the object hit by a right click in the XKT scene. */
+export interface SceneElementActionMessage {
+	type: 'sceneElementAction';
+	action: 'hide' | 'isolate' | 'note';
+	elementId: string;
+}
+
+/** A scene-wide action that clears one visibility override, independent of the hit object. */
+export interface SceneResetActionMessage {
+	type: 'sceneResetAction';
+	action: 'clearIsolation' | 'restoreHiddenElements';
+}
+
+export type SceneMenuActionMessage = SceneElementActionMessage | SceneResetActionMessage;
+
 export interface CommentMarkerClickedMessage {
 	type: 'commentMarkerClicked';
 	/** Marker identity as supplied in `CommentMarker.id` (falls back to the element id). */
@@ -341,19 +497,24 @@ export interface CommentMarkerClickedMessage {
 }
 
 /**
- * The user placed a note anchor while `noteElement` / `notePoint` was the active tool. The host is
- * expected to open its own create dialog and switch the tool back to `select`.
+ * The user placed a note anchor and the viewer is returning to `select`. The host opens its
+ * create dialog and mirrors that tool change.
  */
 export interface NotePlacedMessage {
 	type: 'notePlaced';
 	/** Which note tool produced this: anchored to the element, or to the exact clicked point. */
 	mode: 'element' | 'point';
-	/** The element under the click; null when the click missed all geometry. */
+	/** The element under the click, or null for a surface without a corresponding element record. */
 	elementId: string | null;
 	label?: string;
 	/** The exact clicked surface point, in canonical coordinates. Only sent for `mode: 'point'`. */
 	worldPos?: [number, number, number];
 	camera: CameraState;
+}
+
+/** The user canceled note placement in the iframe. */
+export interface NotePlacementCancelledMessage {
+	type: 'notePlacementCancelled';
 }
 
 export interface CameraChangedMessage {
@@ -367,15 +528,48 @@ export interface ZoomChangedMessage {
 	percent: number;
 }
 
+export interface SectionCutPlaneState {
+	readonly direction: SectionCutDirection;
+	/** UI position on the 0–100 scale, including while the plane is inactive. */
+	readonly positionPercent: number;
+	readonly moved: boolean;
+	readonly reversed: boolean;
+}
+
+export type SectionCutState =
+	| { readonly kind: 'closed' }
+	| { readonly kind: 'pickingFace' }
+	| {
+			readonly kind: 'configured';
+			readonly enabled: boolean;
+			readonly activeDirection: SectionCutDirection;
+			readonly planes: readonly SectionCutPlaneState[];
+			readonly addableDirections: readonly SectionCutSideDirection[];
+			readonly hidesWholeModel?: boolean;
+	  };
+
+/** Availability for the current model and view mode, plus the section panel state. */
+export interface SectionCutChangedMessage {
+	type: 'sectionCutChanged';
+	available: boolean;
+	section: SectionCutState;
+}
+
 export type ViewerToHostMessage =
 	| ReadyMessage
 	| ModelLoadedMessage
 	| LoadErrorMessage
+	| SupplementalModelLoadResultMessage
+	| IndexedModelLoadResultMessage
+	| IndexedModelsFramedMessage
 	| ElementSelectedMessage
+	| SceneMenuActionMessage
 	| CommentMarkerClickedMessage
 	| NotePlacedMessage
+	| NotePlacementCancelledMessage
 	| CameraChangedMessage
-	| ZoomChangedMessage;
+	| ZoomChangedMessage
+	| SectionCutChangedMessage;
 
 // ── Envelope ─────────────────────────────────────────────────────────────────
 
